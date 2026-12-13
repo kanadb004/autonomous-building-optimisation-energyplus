@@ -58,6 +58,7 @@ class SimulationRunner:
         controller=None,
         decision_interval_minutes=15,
         mute_console=False,
+        limits=guardrails.DEFAULT_LIMITS,
     ):
         self.idf_path = Path(idf_path)
         self.epw_path = Path(epw_path)
@@ -70,6 +71,7 @@ class SimulationRunner:
         self.decision_interval = timedelta(minutes=decision_interval_minutes)
         # E+ progress output would corrupt the MCP server's stdio channel.
         self.mute_console = mute_console
+        self.limits = limits
 
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self._error_log_path = self.output_dir / "callback_errors.log"
@@ -265,15 +267,19 @@ class SimulationRunner:
                 prev_heating_c=self._applied_heating_c,
                 prev_cooling_c=self._applied_cooling_c,
                 occupied=occupied,
+                limits=self.limits,
             )
 
-        ex = self.api.exchange
-        ex.set_actuator_value(state, self._handles["heating_actuator"], result.heating_c)
-        ex.set_actuator_value(state, self._handles["cooling_actuator"], result.cooling_c)
+        self._apply_setpoints(state, result.heating_c, result.cooling_c)
         self._applied_heating_c = result.heating_c
         self._applied_cooling_c = result.cooling_c
 
         self._log_decision(ts, occupied, decision, result)
+
+    def _apply_setpoints(self, state, heating_c: float, cooling_c: float) -> None:
+        ex = self.api.exchange
+        ex.set_actuator_value(state, self._handles["heating_actuator"], heating_c)
+        ex.set_actuator_value(state, self._handles["cooling_actuator"], cooling_c)
 
     def _log_decision(self, ts: datetime, occupied: bool, decision, result) -> None:
         entry = {

@@ -41,6 +41,8 @@ def build_server(
     handshake: DecisionHandshake,
     decision_interval_minutes: int,
     peak_demand_kw_threshold: float | None = None,
+    limits: guardrails.Limits = guardrails.DEFAULT_LIMITS,
+    comfort_bands: dict | None = None,
 ) -> FastMCP:
     """Build the FastMCP app. Kept out of main() so tests can construct a
     server without starting EnergyPlus."""
@@ -137,6 +139,13 @@ def build_server(
         """
         latest = datastore.latest()
         current_hour = int(latest["timestamp"][11:13]) if latest else 0
+        if comfort_bands is None:
+            comfort_band = {"heat_floor": limits.occupied_heat_floor_c, "cool_ceiling": limits.occupied_cool_ceiling_c}
+        else:
+            month = int(latest["timestamp"][5:7]) if latest else 1
+            season = "summer" if month in comfort_bands["summer_months"] else "winter"
+            band = comfort_bands[season]
+            comfort_band = {"heat_floor": band["min_c"], "cool_ceiling": band["max_c"], "season": season}
         forecast = [
             {"hour_offset": i, "intensity_kg_per_kwh": intensity_for_hour(current_hour + i)} for i in range(7)
         ]
@@ -151,21 +160,18 @@ def build_server(
                     "is preferable to peak-hour catch-up",
                 },
             },
-            "occupied_comfort_band_c": {
-                "heat_floor": guardrails.OCCUPIED_HEAT_FLOOR_C,
-                "cool_ceiling": guardrails.OCCUPIED_COOL_CEILING_C,
-            },
+            "occupied_comfort_band_c": comfort_band,
             "pmv_target": {
                 "abs_max": metrics.PMV_COMFORT_THRESHOLD,
                 "guidance": "keep each occupied zone's |PMV| at or below this (ASHRAE 55)",
             },
             "guardrail_bounds_c": {
-                "heating_min": guardrails.HEATING_MIN_C,
-                "heating_max": guardrails.HEATING_MAX_C,
-                "cooling_min": guardrails.COOLING_MIN_C,
-                "cooling_max": guardrails.COOLING_MAX_C,
-                "min_deadband": guardrails.MIN_DEADBAND_C,
-                "max_step_per_decision_c": guardrails.MAX_STEP_C,
+                "heating_min": limits.heating_min_c,
+                "heating_max": limits.heating_max_c,
+                "cooling_min": limits.cooling_min_c,
+                "cooling_max": limits.cooling_max_c,
+                "min_deadband": limits.min_deadband_c,
+                "max_step_per_decision_c": limits.max_step_c,
             },
             "decision_interval_minutes": decision_interval_minutes,
             "carbon_intensity_forecast": forecast,
@@ -236,6 +242,10 @@ def main(argv=None) -> int:
     parser.add_argument("--run-id", default="mcp_session")
     parser.add_argument("--decision-interval-minutes", type=int, default=15)
     parser.add_argument("--timeout-s", type=float, default=DEFAULT_TIMEOUT_S)
+    parser.add_argument("--plant", choices=["native", "sinergym"], default="native")
+    parser.add_argument("--climate", choices=["hot", "mixed", "cool"], default="mixed")
+    parser.add_argument("--season", choices=["winter", "summer"], default="winter")
+    parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args(argv)
 
     datastore = SharedState()
@@ -246,9 +256,8 @@ def main(argv=None) -> int:
         datastore.record_decision(entry)
         handshake.publish_result(entry)
 
-    runner = SimulationRunner(
-        idf_path=args.idf,
-        epw_path=args.epw,
+    cfg = config.load()
+    runner_kwargs = dict(
         output_dir=args.output_dir,
         run_id=args.run_id,
         mode="mcp",
@@ -258,10 +267,30 @@ def main(argv=None) -> int:
         on_decision=on_decision,
         mute_console=True,
     )
+    if args.plant == "sinergym":
+        from abms.sinergym_plant import SinergymRunner, runperiod_for_window
+
+        paper = cfg["paper"]
+        limits = guardrails.SINERGYM_5ZONE_LIMITS
+        comfort_bands = paper["comfort_bands"]
+        peak_demand_kw_threshold = paper["peak_demand_kw_threshold_by_climate"][args.climate]
+        runner = SinergymRunner(
+            env_id=paper["climates"][args.climate],
+            seed=args.seed,
+            runperiod=runperiod_for_window(paper["windows"][args.season]),
+            limits=limits,
+            **runner_kwargs,
+        )
+    else:
+        limits = guardrails.DEFAULT_LIMITS
+        comfort_bands = None
+        peak_demand_kw_threshold = cfg.get("peak_demand_kw_threshold")
+        runner = SimulationRunner(idf_path=args.idf, epw_path=args.epw, **runner_kwargs)
     runner.start()
 
-    peak_demand_kw_threshold = config.load().get("peak_demand_kw_threshold")
-    mcp = build_server(datastore, handshake, args.decision_interval_minutes, peak_demand_kw_threshold)
+    mcp = build_server(
+        datastore, handshake, args.decision_interval_minutes, peak_demand_kw_threshold, limits, comfort_bands
+    )
     try:
         mcp.run(transport="stdio")
     finally:

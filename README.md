@@ -61,6 +61,19 @@ python -m abms.agent_runner \
   --run-id demo --output-dir runs/demo/ai --period-days 7
 ```
 
+Sinergym plant (paper track). Same controllers, guardrails and logs on the
+Sinergym 5zone building (EnergyPlus 25.1; see `docs/decisions.md`, "Sinergym
+plant"). Point `ENERGYPLUS_DIR` and `PYTHONPATH` at the 25.1 install:
+
+```bash
+export EPLUS=~/Applications/EnergyPlus-25-1-0
+ENERGYPLUS_DIR=$EPLUS PYTHONPATH=src:$EPLUS python scripts/paper/run_plant_week.py \
+  rbc5zone mixed winter results/paper/dev/rbc 0          # or: rulebased
+ENERGYPLUS_DIR=$EPLUS PYTHONPATH=src:$EPLUS python -m abms.agent_runner \
+  --plant sinergym --climate mixed --season winter --seed 0 --period-days 7 \
+  --run-id mcp_mixed_winter --output-dir results/paper/dev/mcp
+```
+
 Dashboard. Reads the committed `runs/demo_final/` telemetry and never
 touches EnergyPlus:
 
