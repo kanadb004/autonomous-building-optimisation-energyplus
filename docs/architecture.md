@@ -114,6 +114,18 @@ Every clamp is logged with a reason and fed back to the LLM on the next
 cycle, so repeated out-of-bounds proposals get corrected without a human
 stepping in.
 
+## Sinergym plant (paper track)
+
+`src/abms/sinergym_plant.py` provides `SinergymRunner`, a `SimulationRunner`
+subclass that steps a Sinergym 5zone env instead of the native EnergyPlus
+callbacks. Everything above it is shared: controllers, `guardrails.validate`
+(with `Limits`; `SINERGYM_5ZONE_LIMITS` for this plant), `telemetry.csv`,
+`decisions.jsonl`, the decision handshake and the MCP tools. `mcp_server`
+and `agent_runner` take `--plant {native,sinergym} --climate --season --seed`;
+`get_goals_and_constraints` then reports the plant's bounds, the seasonal
+comfort band and the per-climate peak threshold. `controllers/rbc5zone.py`
+is the static reference (no baseline exists on this plant).
+
 ## Design-decision log
 
 See [`decisions.md`](decisions.md) for the dated log of non-obvious

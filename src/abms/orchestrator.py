@@ -33,18 +33,34 @@ DECISION_INTERVAL_MINUTES = 15
 DEFAULT_PERIOD_DAYS = 7.0
 
 
-def run_single(mode: str, output_dir: Path, run_id: str, idf_path=DEFAULT_IDF, epw_path=DEFAULT_EPW) -> Path:
-    controller = BaselineController() if mode == "baseline" else RuleBasedController()
+def run_single(
+    mode: str,
+    output_dir: Path,
+    run_id: str,
+    idf_path=DEFAULT_IDF,
+    epw_path=DEFAULT_EPW,
+    plant: str = "native",
+    controller=None,
+    decision_interval_minutes: int = DECISION_INTERVAL_MINUTES,
+    **plant_kwargs,
+) -> Path:
+    """plant_kwargs go to SinergymRunner: env_id, seed, runperiod (and limits)."""
+    if controller is None:
+        controller = BaselineController() if mode == "baseline" else RuleBasedController()
     run_dir = output_dir / mode
-    runner = SimulationRunner(
-        idf_path=idf_path,
-        epw_path=epw_path,
+    common = dict(
         output_dir=run_dir,
         run_id=run_id,
         mode=mode,
         controller=controller,
-        decision_interval_minutes=DECISION_INTERVAL_MINUTES,
+        decision_interval_minutes=decision_interval_minutes,
     )
+    if plant == "sinergym":
+        from abms.sinergym_plant import SinergymRunner
+
+        runner = SinergymRunner(**common, **plant_kwargs)
+    else:
+        runner = SimulationRunner(idf_path=idf_path, epw_path=epw_path, **common)
     runner.start()
     runner.join()
     if runner.fatal_error:

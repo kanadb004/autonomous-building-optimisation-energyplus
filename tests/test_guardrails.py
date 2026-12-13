@@ -87,3 +87,38 @@ def test_no_clamp_notes_for_clean_occupied_request():
     result = guardrails.validate(21.0, 24.0, prev_heating_c=21.0, prev_cooling_c=24.0, occupied=True)
     assert result.notes == []
     assert not result.clamped
+
+
+def test_rule_ids_parallel_to_notes():
+    cases = {
+        "bounds": dict(h=5.0, c=22.0, ph=12.0, pc=22.0, occ=False),
+        "max_step": dict(h=16.0, c=26.0, ph=12.0, pc=26.0, occ=False),
+        "deadband": dict(h=22.0, c=22.5, ph=22.0, pc=22.5, occ=False),
+        "occupied_floor": dict(h=19.0, c=26.0, ph=19.0, pc=26.0, occ=True),
+        "occupied_ceiling": dict(h=21.0, c=28.0, ph=21.0, pc=28.0, occ=True),
+    }
+    for rule_id, c in cases.items():
+        r = guardrails.validate(c["h"], c["c"], prev_heating_c=c["ph"], prev_cooling_c=c["pc"], occupied=c["occ"])
+        assert rule_id in r.rule_ids, rule_id
+        assert len(r.rule_ids) == len(r.notes)
+    assert guardrails.validate(21.0, 24.0, prev_heating_c=21.0, prev_cooling_c=24.0, occupied=True).rule_ids == []
+
+
+def test_default_limits_match_module_constants():
+    lim = guardrails.DEFAULT_LIMITS
+    assert (lim.heating_min_c, lim.heating_max_c) == (guardrails.HEATING_MIN_C, guardrails.HEATING_MAX_C)
+    assert (lim.cooling_min_c, lim.cooling_max_c) == (guardrails.COOLING_MIN_C, guardrails.COOLING_MAX_C)
+    assert lim.max_step_c == guardrails.MAX_STEP_C
+
+
+def test_sinergym_limits_clamp_to_action_space():
+    lim = guardrails.SINERGYM_5ZONE_LIMITS
+    r = guardrails.validate(
+        30.0, 40.0, prev_heating_c=23.0, prev_cooling_c=29.0, occupied=False, limits=lim
+    )
+    assert r.heating_c == 23.25
+    assert r.cooling_c == 30.0
+    assert r.rule_ids == ["bounds", "bounds"]
+    # Same request under the native limits is bounded differently.
+    native = guardrails.validate(30.0, 40.0, prev_heating_c=23.0, prev_cooling_c=29.0, occupied=False)
+    assert native.heating_c == guardrails.HEATING_MAX_C

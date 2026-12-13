@@ -74,4 +74,31 @@ demo_periods:
     end_month: 7
     end_day: 20
 
+# Paper track: Sinergym 5zone plant (see docs/decisions.md, "Sinergym plant").
+# Windows are [begin_month, begin_day, end_month, end_day]. The comfort bands
+# are Sinergym's own; summer is Jun 1 - Sep 30. Peak thresholds are 0.8 x the
+# largest interval-average HVAC kW of the RBC5Zone week runs (seed 0) over
+# both windows, the same derivation as peak_demand_kw_threshold above, but
+# ignoring the first peak_warmup_hours: every run starts from a 12.8 C building
+# and the cold-start spike is not a controller effect. The peak metric must
+# use the same window.
+paper:
+  climates:
+    hot: Eplus-5zone-hot-continuous-stochastic-v1
+    mixed: Eplus-5zone-mixed-continuous-stochastic-v1
+    cool: Eplus-5zone-cool-continuous-stochastic-v1
+  windows:
+    winter: [1, 14, 1, 20]
+    summer: [7, 14, 7, 20]
+  comfort_bands:
+    winter: {min_c: 20.0, max_c: 23.5}
+    summer: {min_c: 23.0, max_c: 26.0}
+    summer_months: [6, 7, 8, 9]
+  decision_interval_minutes: 60
+  peak_warmup_hours: 2
+  peak_demand_kw_threshold_by_climate:
+    hot: 5.492
+    mixed: 11.048
+    cool: 4.7
+
 run_mode: baseline

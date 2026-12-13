@@ -346,3 +346,68 @@ pointing at it), `sinergym==3.12.2`, `gymnasium==1.4.0`, `ollama==0.6.2`.
   about 2050); set `num_ctx` explicitly so counts are real.
 - **G1 verdict.** Pass: Sinergym 5zone on EnergyPlus 25.1 runs on the Mac
   with no fallback needed.
+
+### Sinergym plant adapter (P2)
+
+`abms.sinergym_plant.SinergymRunner` subclasses `SimulationRunner`, so the
+controllers, guardrails, `telemetry.csv` and `decisions.jsonl` are shared with
+the native plant. Run with `ENERGYPLUS_DIR` and `PYTHONPATH` pointing at the
+25.1 install (the default `ENERGYPLUS_DIR` is 26.1, which would shadow it).
+
+- **Timestamps.** One `env.step` is one 15-minute zone timestep. A record's
+  timestamp is the run start plus (k+1) x 15 min, the end-of-interval
+  convention of the native runner. `info["time_elapsed(hours)"]` is not used
+  (it drifts). The terminal observation repeats the last meter record and is
+  not logged, so a week is 672 rows, as on the native plant.
+- **Seeding the max-step rule.** The reset observation reports the IDF's own
+  setpoints (12.8 / 40.0), outside the action space. The first previous
+  setpoints are those values clipped to `SINERGYM_5ZONE_LIMITS`; without this
+  the first decision's "applied" value differed from what the plant received.
+- **Clipping.** Guardrails clamp to the 5zone action space; the adapter also
+  `np.clip`s the action, which only matters for `bypass_guardrails`
+  controllers (RBC5Zone).
+- **Output.** `sinergym.config.modeling.CWD` is set per run so the workspace
+  lands in `<output_dir>/sinergym/`. With `mute_console`, Sinergym's logger
+  and progress bar (written to stdout) are redirected to stderr, since stdout
+  is the MCP channel.
+- **Determinism.** Two RBC5Zone runs (mixed, winter, seed 0) give an identical
+  `telemetry.csv`.
+- **Native regression.** `orchestrator compare` still gives
+  `energy_saved_pct = 8.003047745494113`; `regenerate_summaries.py` shows no diff.
+
+RBC5Zone, 1 week, seed 0, total HVAC kWh / peak interval-average kW:
+
+| Climate | Winter (Jan 14-20) | Summer (Jul 14-20) |
+|---|---|---|
+| hot | 352.60 / 5.94 | 400.35 / 6.87 |
+| mixed | 621.99 / 19.32 | 346.83 / 6.60 |
+| cool | 346.98 / 10.08 | 341.31 / 10.67 |
+
+**Peak-demand thresholds** (0.8 x the larger weekly peak after a 2-hour
+warm-up, kW; `paper.peak_demand_kw_threshold_by_climate`,
+`paper.peak_warmup_hours: 2`): hot 5.492, mixed 11.048, cool 4.700.
+
+Decision (2026-12-14, before any controller comparison): the literal formula
+(no warm-up cut) gave hot 5.492, mixed 15.456, cool 8.539. The mixed and cool
+peaks (19.32 and 10.67 kW) are the cold-start recovery in the first 90
+minutes from the 12.8 C initial building, the same for every controller. With
+those thresholds the peak-exceedance metric would almost never trigger in two
+of three climates. So the first 2 hours are excluded from the threshold
+derivation and, for consistency, from the peak metrics themselves (peak
+exceedance, time above threshold, peak kW); otherwise every run would carry
+an unavoidable start-up exceedance. Sensitivity of the cut: 1 h gives mixed
+12.274 (spike not fully decayed), 2 h and 3 h give identical values
+(mixed 11.048, cool 4.700), so 2 h is on the plateau. Hot is unchanged. P3
+must implement the same warm-up exclusion in the peak metrics.
+
+**Reset setpoints.** The reset observation reports the IDF's own setpoints
+(heating 12.8, cooling 40.0), outside the action space. They are clipped to
+`SINERGYM_5ZONE_LIMITS` (heating 12.8, cooling 30.0) to seed the max-step
+rule: the closest valid version of the real starting state, applied the same
+way in every arm. No nominal seed (such as 20/24) and no exemption for the
+first decision. Check on the RuleBased mixed-winter week: the max-step rule
+fires at decision 0 and then once per day at the morning step, not on
+several consecutive start-up decisions, so no separate start-up label is
+needed. Re-check on the LLM runs in P6; if more than decisions 0-1 are
+affected, extend the single warm-up window to cover them for the
+intervention, autonomy and comfort metrics too.

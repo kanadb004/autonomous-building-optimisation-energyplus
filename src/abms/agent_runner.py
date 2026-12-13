@@ -177,6 +177,10 @@ async def run_agent_session(
     history_hours: int,
     fallback_controller=None,
     mode: str = "structured",
+    plant: str = "native",
+    climate: str = "mixed",
+    season: str = "winter",
+    seed: int = 0,
 ) -> dict:
     """Run one AI-controlled simulation to completion.
 
@@ -203,6 +207,14 @@ async def run_agent_session(
             str(decision_interval_minutes),
             "--timeout-s",
             str(timeout_s),
+            "--plant",
+            plant,
+            "--climate",
+            climate,
+            "--season",
+            season,
+            "--seed",
+            str(seed),
         ],
         env={**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")},
     )
@@ -355,6 +367,10 @@ def main(argv=None) -> int:
         default=None,
         help="Overrides llm_agent.mode in config/default.yaml.",
     )
+    parser.add_argument("--plant", choices=["native", "sinergym"], default="native")
+    parser.add_argument("--climate", choices=["hot", "mixed", "cool"], default="mixed")
+    parser.add_argument("--season", choices=["winter", "summer"], default="winter")
+    parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args(argv)
 
     cfg = config.load()
@@ -377,6 +393,10 @@ def main(argv=None) -> int:
             llm_agent=llm_agent,
             history_hours=history_hours,
             mode=mode,
+            plant=args.plant,
+            climate=args.climate,
+            season=args.season,
+            seed=args.seed,
         )
     )
     print(json.dumps(report, indent=2))
