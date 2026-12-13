@@ -11,6 +11,7 @@ in case this process dies.
 
 import argparse
 import asyncio
+import gzip
 import json
 import math
 import os
@@ -22,7 +23,14 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from abms import config
-from abms.controllers.llm_agent import LLMAgent, OllamaUnavailableError
+from abms.controllers.llm_agent import (
+    FakeLLMAgent,
+    LLMAgent,
+    OllamaUnavailableError,
+    merge_stats,
+    new_stats,
+    record_call,
+)
 from abms.controllers.rulebased import RuleBasedController
 from abms.decision_parsing import DecisionParseError
 
@@ -43,7 +51,30 @@ NATIVE_TIMEOUT_S = 180.0
 
 
 class NativeToolCallError(RuntimeError):
-    """Native tool-calling failed. Callers fall back to structured mode."""
+    """Native tool-calling failed. Callers fall back to structured mode.
+
+    kind is one of no_tool_call, unknown_tool, invalid_args, rejected,
+    tool_error, round_cap, chat_error.
+    """
+
+    def __init__(self, kind: str, message: str):
+        super().__init__(message)
+        self.kind = kind
+
+
+class ToolCallError(RuntimeError):
+    """The MCP server answered a tool call with an error result, e.g. an
+    argument that failed schema validation."""
+
+
+class ReadFailure(RuntimeError):
+    """A read tool result was unusable twice in a row."""
+
+
+# Keys a read result must carry before the runner relies on it.
+STATE_KEYS = ("sim_datetime", "awaiting_decision", "zones", "occupied", "current_setpoints")
+GOALS_KEYS = ("goals", "guardrail_bounds_c")
+HISTORY_KEYS = ("hourly",)
 
 
 def _mcp_tool_to_ollama(tool) -> dict:
@@ -78,14 +109,17 @@ async def run_native_decision(
     tools_spec: list,
     ollama_client,
     model: str,
-    temperature: float,
+    options: dict,
     system_prompt: str,
+    stats: dict,
     max_rounds: int = NATIVE_MAX_ROUNDS,
+    chat_kwargs: dict | None = None,
 ) -> dict:
     """One decision with the model driving its own tool calls.
 
     Returns heating_c, cooling_c, reasoning and the write result once
-    set_zone_setpoints has been accepted.
+    set_zone_setpoints has been accepted. Every completion is added to
+    stats, including those of a decision that ends in an error.
     """
     tool_names = {t["function"]["name"] for t in tools_spec}
     messages = [
@@ -106,35 +140,37 @@ async def run_native_decision(
                 model=model,
                 messages=messages,
                 tools=tools_spec,
-                options={"temperature": temperature},
+                options=options,
+                **(chat_kwargs or {}),
             )
         except Exception as e:
-            raise NativeToolCallError(f"native chat call failed: {e}") from e
+            raise NativeToolCallError("chat_error", f"native chat call failed: {e}") from e
 
         message = response["message"]
+        record_call(stats, messages, message, response, options["num_ctx"])
         tool_calls = message.get("tool_calls") or []
         if not tool_calls:
-            raise NativeToolCallError("model returned no tool call")
+            raise NativeToolCallError("no_tool_call", "model returned no tool call")
         messages.append({"role": "assistant", "content": message.get("content") or "", "tool_calls": tool_calls})
 
         for call in tool_calls:
             name = call["function"]["name"]
             arguments = call["function"]["arguments"] or {}
             if name not in tool_names:
-                raise NativeToolCallError(f"model called unknown tool {name!r}")
+                raise NativeToolCallError("unknown_tool", f"model called unknown tool {name!r}")
             if name == "set_zone_setpoints" and not (
                 isinstance(arguments.get("heating_c"), (int, float)) and isinstance(arguments.get("cooling_c"), (int, float))
             ):
-                raise NativeToolCallError(f"set_zone_setpoints called with invalid arguments {arguments!r}")
+                raise NativeToolCallError("invalid_args", f"set_zone_setpoints called with invalid arguments {arguments!r}")
             try:
                 result = await _call(session, name, arguments)
             except Exception as e:
-                raise NativeToolCallError(f"tool call {name!r} failed: {e}") from e
+                raise NativeToolCallError("tool_error", f"tool call {name!r} failed: {e}") from e
             messages.append({"role": "tool", "content": json.dumps(result)})
 
             if name == "set_zone_setpoints":
                 if not result.get("accepted"):
-                    raise NativeToolCallError(f"set_zone_setpoints rejected: {result.get('reason')}")
+                    raise NativeToolCallError("rejected", f"set_zone_setpoints rejected: {result.get('reason')}")
                 applied = result.get("applied") or {}
                 return {
                     "heating_c": applied.get("heating_c"),
@@ -143,7 +179,7 @@ async def run_native_decision(
                     "write_result": result,
                 }
 
-    raise NativeToolCallError(f"round cap ({max_rounds}) reached without set_zone_setpoints")
+    raise NativeToolCallError("round_cap", f"round cap ({max_rounds}) reached without set_zone_setpoints")
 
 
 def expected_decision_count(period_days: float, decision_interval_minutes: int) -> int:
@@ -154,14 +190,46 @@ def _log(line: str) -> None:
     print(line, flush=True)
 
 
+def _append_jsonl(path: Path, obj: dict) -> None:
+    with open(path, "a") as f:
+        f.write(json.dumps(obj) + "\n")
+        f.flush()
+
+
+def _append_prompts(path: Path, obj: dict) -> None:
+    # Each append is its own gzip member; the concatenation still reads as one file.
+    with gzip.open(path, "at", encoding="utf-8") as f:
+        f.write(json.dumps(obj) + "\n")
+
+
 async def _call(session: ClientSession, tool: str, arguments: dict | None = None) -> dict:
     result = await session.call_tool(tool, arguments or {})
+    if result.isError:
+        text = result.content[0].text if result.content else ""
+        raise ToolCallError(f"{tool!r} returned an error: {text[:300]}")
     if result.structuredContent is not None:
         return result.structuredContent
     try:
         return json.loads(result.content[0].text)
     except Exception as e:
         raise RuntimeError(f"could not parse {tool!r} result: {e} -- content={result.content!r}") from e
+
+
+async def _read(session: ClientSession, tool: str, required: tuple, arguments: dict | None = None) -> dict:
+    """Call a read tool; if the result is unparsable or lacks a required
+    key, call once more, then give up with ReadFailure. An error entry from
+    the server (nothing recorded yet) is passed through for the caller."""
+    last = None
+    for _ in range(2):
+        try:
+            result = await _call(session, tool, arguments)
+        except Exception as e:
+            last = e
+            continue
+        if isinstance(result, dict) and ("error" in result or all(k in result for k in required)):
+            return result
+        last = f"missing keys in {result!r}"[:200]
+    raise ReadFailure(f"{tool}: {last}")
 
 
 async def run_agent_session(
@@ -173,7 +241,7 @@ async def run_agent_session(
     decision_interval_minutes: int,
     timeout_s: float,
     max_decisions: int,
-    llm_agent: LLMAgent,
+    llm_agent: "LLMAgent | FakeLLMAgent",
     history_hours: int,
     fallback_controller=None,
     mode: str = "structured",
@@ -219,14 +287,44 @@ async def run_agent_session(
         env={**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")},
     )
 
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    events_path = out_dir / "agent_events.jsonl"
+    prompts_path = out_dir / "prompts.jsonl.gz"
+    events_path.unlink(missing_ok=True)
+    prompts_path.unlink(missing_ok=True)
+
     decisions_made = 0
     llm_decisions = 0
     fallback_decisions = 0
     native_decisions = 0
     native_fallback_decisions = 0
+    skipped_decisions = 0
     last_sim_datetime = None
+    skipped_at = None
     last_progress_at = time.monotonic()
     previous_feedback = None
+
+    def log_event(sim_datetime, source, started, stats, **extra) -> None:
+        event = {
+            "sim_datetime": sim_datetime,
+            "model": llm_agent.model,
+            "source": source,
+            "latency_s": round(time.monotonic() - started, 3),
+            "llm_calls": stats["llm_calls"],
+            "repair_used": stats["repair_used"],
+            "parse_error": stats["parse_error"],
+            "native_error_kind": None,
+            "usage": stats["usage"],
+            "ctx_overflow": stats["ctx_overflow"],
+            "schema_rejected": False,
+            "write_accepted": None,
+            "late": False,
+        }
+        event.update(extra)
+        _append_jsonl(events_path, event)
+        if stats["calls"]:
+            _append_prompts(prompts_path, {"sim_datetime": sim_datetime, "source": source, "calls": stats["calls"]})
 
     async with stdio_client(params) as (read, write):
         async with ClientSession(read, write) as session:
@@ -241,7 +339,14 @@ async def run_agent_session(
                 native_system_prompt = build_native_system_prompt(llm_agent.system_prompt)
 
             while decisions_made < max_decisions:
-                state = await _call(session, "get_building_state")
+                try:
+                    state = await _read(session, "get_building_state", STATE_KEYS)
+                except ReadFailure as e:
+                    _log(f"[agent_runner] ALERT: state read failed twice -- {e}")
+                    if time.monotonic() - last_progress_at > STALL_TIMEOUT_S:
+                        break
+                    await asyncio.sleep(POLL_INTERVAL_S)
+                    continue
                 if state.get("sim_datetime") != last_sim_datetime:
                     last_sim_datetime = state.get("sim_datetime")
                     last_progress_at = time.monotonic()
@@ -252,16 +357,29 @@ async def run_agent_session(
                     )
                     break
 
-                if not state.get("awaiting_decision"):
+                if not state.get("awaiting_decision") or state.get("sim_datetime") == skipped_at:
                     await asyncio.sleep(POLL_INTERVAL_S)
                     continue
 
-                goals = await _call(session, "get_goals_and_constraints")
-                history = await _call(session, "get_recent_history", {"hours": history_hours})
+                started = time.monotonic()
+                stats = new_stats()
+                try:
+                    goals = await _read(session, "get_goals_and_constraints", GOALS_KEYS)
+                    history = await _read(session, "get_recent_history", HISTORY_KEYS, {"hours": history_hours})
+                except ReadFailure as e:
+                    # No submit: the server's deadline fallback applies this decision.
+                    _log(f"[agent_runner] ALERT: skipping decision at {state.get('sim_datetime')} -- {e}")
+                    skipped_at = state.get("sim_datetime")
+                    skipped_decisions += 1
+                    decisions_made += 1
+                    log_event(skipped_at, "skipped-read-failure", started, stats, parse_error=str(e)[:200])
+                    continue
 
                 source = None
                 write_result = None
+                schema_rejected = False
                 native_attempted = False
+                native_error_kind = None
                 if mode == "native":
                     native_attempted = True
                     try:
@@ -270,18 +388,21 @@ async def run_agent_session(
                             native_tools_spec,
                             llm_agent.client,
                             llm_agent.model,
-                            llm_agent.temperature,
+                            llm_agent.options,
                             native_system_prompt,
+                            stats,
+                            chat_kwargs=llm_agent.chat_kwargs,
                         )
                         source = "llm-native"
                         heating_c, cooling_c, reasoning = native["heating_c"], native["cooling_c"], native["reasoning"]
                         write_result = native["write_result"]
                         native_decisions += 1
                     except NativeToolCallError as e:
+                        native_error_kind = e.kind
                         native_fallback_decisions += 1
                         _log(
                             f"[agent_runner] ALERT: native tool-calling failed at "
-                            f"{state.get('sim_datetime')} -- {e} -- falling back to structured mode "
+                            f"{state.get('sim_datetime')} -- {e.kind}: {e} -- falling back to structured mode "
                             "for this decision"
                         )
 
@@ -295,6 +416,7 @@ async def run_agent_session(
                         source, fallback_reason = "fallback-ollama-unavailable", str(e)
                     except DecisionParseError as e:
                         source, fallback_reason = "fallback-malformed-output", str(e)
+                    merge_stats(stats, llm_agent.last_stats)
 
                     if source in ("fallback-ollama-unavailable", "fallback-malformed-output"):
                         _log(f"[agent_runner] ALERT: {source} at {state.get('sim_datetime')} -- {fallback_reason}")
@@ -305,14 +427,42 @@ async def run_agent_session(
                         llm_decisions += 1
 
                 if write_result is None:
-                    write_result = await _call(
-                        session,
-                        "set_zone_setpoints",
-                        {"heating_c": heating_c, "cooling_c": cooling_c, "reasoning": reasoning},
-                    )
+                    try:
+                        write_result = await _call(
+                            session,
+                            "set_zone_setpoints",
+                            {"heating_c": heating_c, "cooling_c": cooling_c, "reasoning": reasoning},
+                        )
+                    except ToolCallError as e:
+                        # The tool's argument ranges rejected the model's numbers: an
+                        # invalid output, so the runner-side substitute is submitted.
+                        _log(f"[agent_runner] ALERT: write rejected at {state.get('sim_datetime')} -- {e}")
+                        stats["parse_error"] = stats["parse_error"] or str(e)[:300]
+                        source = "fallback-malformed-output"
+                        schema_rejected = True
+                        heating_c, cooling_c = fallback_controller.decide(state)
+                        reasoning = f"[{source}] {e}"
+                        fallback_decisions += 1
+                        llm_decisions -= 1
+                        write_result = await _call(
+                            session,
+                            "set_zone_setpoints",
+                            {"heating_c": heating_c, "cooling_c": cooling_c, "reasoning": reasoning},
+                        )
                 decisions_made += 1
                 last_progress_at = time.monotonic()
                 previous_feedback = write_result
+                accepted = bool(write_result.get("accepted"))
+                log_event(
+                    state.get("sim_datetime"),
+                    source,
+                    started,
+                    stats,
+                    native_error_kind=native_error_kind,
+                    schema_rejected=schema_rejected,
+                    write_accepted=accepted,
+                    late=not accepted,
+                )
 
                 applied = write_result.get("applied") or {}
                 _log(
@@ -326,7 +476,8 @@ async def run_agent_session(
     _log(
         f"[agent_runner] done -- {decisions_made} decisions "
         f"({llm_decisions} llm, {fallback_decisions} runner-side fallback, "
-        f"{native_decisions} llm-native, {native_fallback_decisions} native->structured fallback)"
+        f"{native_decisions} llm-native, {native_fallback_decisions} native->structured fallback, "
+        f"{skipped_decisions} skipped)"
     )
     return {
         "run_id": run_id,
@@ -336,6 +487,7 @@ async def run_agent_session(
         "fallback_decisions": fallback_decisions,
         "native_decisions": native_decisions,
         "native_fallback_decisions": native_fallback_decisions,
+        "skipped_decisions": skipped_decisions,
     }
 
 
@@ -343,12 +495,17 @@ def build_llm_agent(overrides: dict | None = None) -> tuple[LLMAgent, int, str]:
     """Build the LLMAgent from config.
 
     history_hours and mode are returned separately because they belong to
-    the runner, not to the agent's constructor.
+    the runner, not to the agent's constructor. The per-model `models` map
+    supplies `think` unless an override sets it.
     """
     cfg = config.llm_agent_config()
     cfg.update(overrides or {})
     history_hours = cfg.pop("history_hours")
     mode = cfg.pop("mode", "structured")
+    models = cfg.pop("models", None) or {}
+    think = models.get(cfg["model"], {}).get("think")
+    if think is not None:
+        cfg.setdefault("think", think)
     return LLMAgent(**cfg), history_hours, mode
 
 
@@ -371,11 +528,17 @@ def main(argv=None) -> int:
     parser.add_argument("--climate", choices=["hot", "mixed", "cool"], default="mixed")
     parser.add_argument("--season", choices=["winter", "summer"], default="winter")
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--fake-llm", action="store_true", help="Answer with the rule-based decision; no Ollama.")
     args = parser.parse_args(argv)
+    if args.fake_llm and args.mode == "native":
+        parser.error("--fake-llm only supports structured mode")
 
     cfg = config.load()
     decision_interval = args.decision_interval_minutes or cfg["decision_interval_minutes"]["llm"]
-    llm_agent, history_hours, config_mode = build_llm_agent()
+    if args.fake_llm:
+        llm_agent, history_hours, config_mode = FakeLLMAgent(), cfg["llm_agent"]["history_hours"], "structured"
+    else:
+        llm_agent, history_hours, config_mode = build_llm_agent()
     mode = args.mode or config_mode
     # Native mode needs the longer timeout; structured keeps the 60s default.
     timeout_s = args.timeout_s if args.timeout_s is not None else (NATIVE_TIMEOUT_S if mode == "native" else 60.0)

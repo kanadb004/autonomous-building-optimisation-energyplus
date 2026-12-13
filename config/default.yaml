@@ -52,6 +52,15 @@ llm_agent:
   request_timeout_s: 45
   keep_alive: "10m"
   max_repair_retries: 1
+  # Sent with every call. Ollama's default of 4096 silently truncates long
+  # prompts, which makes token counts unreliable.
+  num_ctx: 8192
+  # Per-model overrides. think: false turns off the reasoning phase of
+  # Qwen3-style models, which would otherwise dominate the latency.
+  models:
+    qwen3:4b: {think: false}
+    qwen3:8b: {think: false}
+    qwen3:14b: {think: false}
   history_hours: 6
   # structured prefetches state and asks for one JSON decision, and is what
   # the demo and extended runs used. native lets the model drive its own

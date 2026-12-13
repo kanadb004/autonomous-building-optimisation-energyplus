@@ -411,3 +411,101 @@ several consecutive start-up decisions, so no separate start-up label is
 needed. Re-check on the LLM runs in P6; if more than decisions 0-1 are
 affected, extend the single warm-up window to cover them for the
 intervention, autonomy and comfort metrics too.
+
+### Decision instrumentation
+
+Facts checked against the installed packages (ollama 0.6.2, mcp 1.28.1):
+
+- `Client.chat` takes `think` as a keyword and `options` as a dict. `num_ctx`
+  and `seed` go in `options`; `think` is sent only when set.
+- Replies are subscriptable and support `.get`, so the usage counters
+  (`prompt_eval_count`, `eval_count`, `total_duration`, `load_duration`) are
+  read with `.get(k) or 0`. Tool-call messages are pydantic objects and are
+  converted with `model_dump` before they are written to the prompt log.
+- A FastMCP tool whose arguments fail validation does not raise on the client:
+  `call_tool` returns an error result (`isError` true). `_call` turns that into
+  `ToolCallError`. In structured mode the runner then submits the rule-based
+  decision instead and logs the source as `fallback-malformed-output`; in
+  native mode it counts as a `tool_error`.
+- Field ranges on the tools (0-50 C for setpoints, 1-24 for history hours) are
+  sanity limits, not the guardrail bounds. The guardrail still clamps inside
+  them.
+
+Log layout per run directory:
+
+- `decisions.jsonl` (plant side) gains `decision_source` (`client` or
+  `deadline_fallback`; null for controllers that are not the MCP bridge),
+  `rule_ids` (parallel to `guardrail_notes`) and `decision_interval_min`.
+- `agent_events.jsonl` (runner side), one line per decision, keyed by
+  `sim_datetime`, which equals `timestamp` in `decisions.jsonl`. Fields:
+  `source`, `latency_s` (from the runner seeing the decision pending to the
+  write returning), `llm_calls`, `repair_used`, `parse_error` (first failure),
+  `native_error_kind`, `usage` (summed over calls), `ctx_overflow` (a prompt of
+  at least `num_ctx - 16` tokens), `write_accepted`, `late` (write refused
+  because nothing was pending). A decision the runner gives up on after two
+  failed reads has `source` `skipped-read-failure` and no write; the server's
+  deadline fallback then applies it, so the matching `decisions.jsonl` line has
+  `decision_source` `deadline_fallback`.
+- `prompts.jsonl.gz`, one line per decision with every call's exact messages,
+  reply and usage. Each line is appended as its own gzip member, so the file
+  reads as one stream.
+
+Token cost uses `prompt_eval_count` and `eval_count` from the reply (no
+tokenizer path, per the earlier cache check). `--seed` is not yet wired to the
+Ollama `seed` option; `LLMAgent(seed=...)` exists and the sweep harness will
+pass it.
+
+### Paper metrics and live checks
+
+Metric definitions live in `metrics.py` (`paper_summary` = `summarize_run` plus
+the pieces below).
+
+- Comfort uses the seasonal band (`paper.comfort_bands`) over occupied
+  zone-timesteps: kelvin-hours outside the band, zone-hours outside it, and
+  zone-hours with PPD above 20% (PPD from the same fixed-assumption PMV).
+- Peak metrics skip the first `peak_warmup_hours` (2 h = the first 8 rows at
+  15 min), the window the thresholds were derived on. `paper_summary`
+  overrides the peak keys of `summarize_run` with these.
+- Decision metrics join `decisions.jsonl` rows to `agent_events.jsonl` on
+  `timestamp == sim_datetime`; the decision count is the number of rows in
+  `decisions.jsonl`. Unjoined rows on either side are reported, never dropped.
+- Intervention rate is over LLM-sourced decisions (`llm`, `llm-native`,
+  `structured-after-native-failure`). Invalid-output rate, latency and token
+  means are over decisions that made at least one LLM call; fallbacks with no
+  call carry `llm_calls` 0 and zero usage (not missing keys), so they do not
+  dilute the means. Latency percentiles exclude the first decision, which is
+  reported as cold start.
+- Autonomy needs: source `llm` or `llm-native`, no repair, no parse or native
+  error, no schema rejection, accepted and on-time write, no guardrail rule
+  (`shadow_rule_ids` for the shadow variant), and `decision_source` not
+  `deadline_fallback`. `skipped-read-failure` is never autonomous. A plant clip
+  is not logged because the guardrail limits equal the plant action space, so
+  that term of the definition is always false.
+- Events gained `model` (`fake` for `--fake-llm`; aggregation must refuse
+  those runs, `decision_metrics` reports `fake_run`) and `schema_rejected`
+  (the typed tool schema refused the write). Schema rejections are logged as
+  `fallback-malformed-output` in every arm, so they are a layer of their own
+  and must be reported separately from guardrail interventions.
+- The hallucinated-state taxonomy entry is a regex heuristic. The first
+  version flagged 11 of 26 decisions on the first real run, all false
+  positives ("No zones are occupied", "occupied comfort band"); it now needs a
+  positive "building/zone is occupied/unoccupied" claim and ignores negated
+  forms. It still needs the manual audit before the numbers are quoted.
+
+Live checks (2026-12-14, Mac, Ollama):
+
+- Structured run, qwen2.5:3b-instruct, Sinergym mixed winter, 1 day, seed 0
+  (26 decisions: the runner stops 2 decisions after the day, and the plant
+  keeps stepping until then, so telemetry covers about 26 h): 80.8%
+  autonomy, 16% intervention rate, one malformed output, warm latency p50
+  20.6 s, about 3,065 prompt and 64 completion tokens per decision.
+- qwen3:4b with `think=False`: the reply has no `thinking` field, but in free
+  text it still reasons in `content` (about 800 tokens for a one-line
+  question). With `format=json`, as the structured runner sends it, the reply
+  is a short JSON object (218 tokens) with no thinking. So `think: false` is
+  enough for structured mode; native mode, which has no JSON format, may leak
+  reasoning into content and should be watched.
+- Native mode, qwen2.5:3b, 5 decisions: 4 completed natively with one call
+  each (the model went straight to `set_zone_setpoints` without calling a
+  read tool), 1 fell back to structured because the first chat call timed out
+  on a cold model load.
