@@ -293,3 +293,56 @@ pre-rewrite commits. They were moved to the equivalent commits on `main`:
 
 Each old and new commit has the same tree, so checking out a tag gives
 exactly the code it did before; only the history behind it changed.
+
+## Sinergym plant
+
+Findings from the paper-track spike (`scripts/paper/inspect_sinergym.py`,
+`scripts/paper/check_ollama.py`). Versions: EnergyPlus 25.1.0
+(`~/Applications/EnergyPlus-25-1-0`, run with `EPLUS_PATH` and `PYTHONPATH`
+pointing at it), `sinergym==3.12.2`, `gymnasium==1.4.0`, `ollama==0.6.2`.
+
+- **Environments.** `Eplus-5zone-{hot,mixed,cool}-continuous-stochastic-v1`
+  (5ZoneAutoDXVAV; weather Davis-Monthan, JFK, Port Angeles). All three
+  create and run.
+- **Action.** `Box([12, 23.25], [23.25, 30], (2,), float32)`: heating then
+  cooling setpoint. One pair applies to the whole building, not per zone.
+  Out-of-space actions are not clipped; `step` raises `ValueError`, so the
+  adapter must clip. The read-back setpoints equal the action exactly.
+- **Observation (default, 17).** month, day_of_month, hour, outdoor
+  temperature/humidity, wind speed/direction, diffuse/direct solar,
+  air_temperature, air_humidity, people_occupant, heating/cooling setpoint,
+  co2_emission, HVAC_electricity_demand_rate, total_electricity_HVAC. The
+  zone variables cover only SPACE5-1.
+- **All five zones.** Passing `variables=` to `gym.make` with
+  `("Zone Air Temperature", z)` and `("Zone People Occupant Count", z)` for
+  SPACE1-1..SPACE5-1 works. The zone names equal `ZONE_NAMES`. The default
+  reward reads `air_temperature`, so `reward_kwargs` must name the new
+  temperature variables.
+- **Meters.** Only `Electricity:HVAC` (no gas meter in this model; the
+  plant is all-electric).
+- **Meter semantics.** Interval value in joules per 15-minute step, not
+  cumulative. Cross-check on a 1-week run at a constant (20, 26) action:
+  `obs[t]` equals `eplusout.mtr` record `t+1` (the reset observation takes
+  record 0), relative difference of the sums 2.4e-12. The last step repeats
+  the final record.
+- **Run period and timesteps.** Default is the full year 1991 at 4
+  steps/hour (35040 steps). Override with
+  `building_config={"runperiod": (d0, m0, y0, d1, m1, y1), "timesteps_per_hour": n}`.
+  Weather variability (stochastic ids): dry bulb (1.0, 0.0, 24.0) and
+  relative humidity ((2.0, 5.0), 0.0, 24.0, (0, 100)).
+- **RBC.** `RBC5Zone(env).act(obs)`; summer setpoints (23, 26), winter
+  (20, 23.5).
+- **Output folder.** Sinergym fixes its workspace root (one
+  `Eplus-...-resN` folder per env, with `episode-N/output/`) from the
+  working directory at import time. Change directory before importing
+  sinergym to redirect it.
+- **Ollama (qwen2.5:3b-instruct).**
+  C1: the `think` kwarg is accepted and harmless. C2: a fixed `seed` at
+  temperature 0.2 is not deterministic (2 distinct outputs in 4 calls); at
+  temperature 0 it is (1 in 3). C3: no prefix-cache effect, an identical
+  prompt reports the same `prompt_eval_count` (3636 and 3636), so token cost
+  can use `prompt_eval_count`. C4: the default context is 4096 tokens and
+  an over-long prompt is silently truncated (`prompt_eval_count` pins at
+  about 2050); set `num_ctx` explicitly so counts are real.
+- **G1 verdict.** Pass: Sinergym 5zone on EnergyPlus 25.1 runs on the Mac
+  with no fallback needed.
