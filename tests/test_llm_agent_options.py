@@ -166,3 +166,17 @@ def test_length_cut_is_flagged_truncated_and_repaired():
     agent.propose(STATE, {}, {})
     assert agent.last_stats["truncated"] is True and agent.last_stats["repair_used"] is True
     assert [c["done_reason"] for c in agent.last_stats["call_log"]] == ["length", "stop"]
+
+
+def test_cli_seed_reaches_every_call():
+    from abms.agent_runner import build_llm_agent, llm_overrides
+
+    args = type("A", (), {"seed": 5, "request_timeout_s": None})()
+    agent, _, _ = build_llm_agent(llm_overrides(args))
+    assert agent.seed == 5
+    agent._client = StubClient([GOOD])
+    agent.propose(STATE, {}, {})
+    assert agent._client.calls[0]["options"]["seed"] == 5
+    agent._client = StubClient([GOOD])
+    agent.warmup()
+    assert agent._client.calls[0]["options"]["seed"] == 5

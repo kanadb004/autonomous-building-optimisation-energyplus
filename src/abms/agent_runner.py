@@ -540,6 +540,15 @@ def build_llm_agent(overrides: dict | None = None) -> tuple[LLMAgent, int, str]:
     return LLMAgent(**cfg), history_hours, mode
 
 
+def llm_overrides(args) -> dict:
+    """Command-line values that replace config for the LLM agent. The run seed
+    is always passed on, so the Ollama sampling is repeatable."""
+    overrides = {"seed": args.seed}
+    if args.request_timeout_s:
+        overrides["request_timeout_s"] = args.request_timeout_s
+    return overrides
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--idf", default=str(DEFAULT_IDF))
@@ -571,8 +580,7 @@ def main(argv=None) -> int:
     if args.fake_llm:
         llm_agent, history_hours, config_mode = FakeLLMAgent(), cfg["llm_agent"]["history_hours"], "structured"
     else:
-        overrides = {"request_timeout_s": args.request_timeout_s} if args.request_timeout_s else None
-        llm_agent, history_hours, config_mode = build_llm_agent(overrides)
+        llm_agent, history_hours, config_mode = build_llm_agent(llm_overrides(args))
     mode = args.mode or config_mode
     # Native mode needs the longer timeout; structured keeps its own default.
     timeout_s = args.timeout_s if args.timeout_s is not None else (NATIVE_TIMEOUT_S if mode == "native" else STRUCTURED_TIMEOUT_S)
