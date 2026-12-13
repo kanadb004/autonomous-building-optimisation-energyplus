@@ -694,8 +694,8 @@ total minus that.
 | raw | full | 23,889 | 12,265 | 11,080 | 603% |
 | raw | 1 | 20,821 | 9,197 | 8,012 | 436% |
 
-Compact encodings cut the data part by 25-55% but the whole prompt by only
-15-33%, because the fixed 1,185 tokens stay. Characters overstate the saving:
+Compact encodings cut the data part by 22-54% but the whole prompt by only
+13-33%, because the fixed 1,185 tokens stay. Characters overstate the saving:
 toon is 41% fewer characters than json_pretty and 17% fewer tokens, since digits
 tokenize one by one. Raw is four to six times the structured prompt.
 
