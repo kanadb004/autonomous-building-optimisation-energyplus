@@ -292,6 +292,11 @@ class SimulationRunner:
             "guardrail_notes": result.notes,
             # None unless the controller sets last_reasoning.
             "reasoning": getattr(self.controller, "last_reasoning", None),
+            # None unless the controller sets last_source ("client" or
+            # "deadline_fallback" for the MCP bridge).
+            "decision_source": getattr(self.controller, "last_source", None),
+            "rule_ids": list(result.rule_ids),
+            "decision_interval_min": self.decision_interval.total_seconds() / 60,
         }
         self._decision_log_file.write(json.dumps(entry) + "\n")
         self._decision_log_file.flush()

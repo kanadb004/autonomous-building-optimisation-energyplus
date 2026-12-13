@@ -14,10 +14,16 @@ from pathlib import Path
 import httpx
 import ollama
 
+from abms.controllers.rulebased import RuleBasedController
 from abms.decision_parsing import Decision, DecisionParseError, parse_decision
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SYSTEM_PROMPT_PATH = REPO_ROOT / "prompts" / "controller_system.md"
+
+
+USAGE_KEYS = ("prompt_eval_count", "eval_count", "total_duration", "load_duration")
+# A prompt this close to num_ctx may have been truncated by Ollama.
+CTX_MARGIN = 16
 
 
 class OllamaUnavailableError(RuntimeError):
@@ -27,6 +33,52 @@ class OllamaUnavailableError(RuntimeError):
 
 def load_system_prompt() -> str:
     return SYSTEM_PROMPT_PATH.read_text()
+
+
+def new_stats() -> dict:
+    """Per-decision call record: counts, summed usage and the exact prompts."""
+    return {
+        "llm_calls": 0,
+        "repair_used": False,
+        "parse_error": None,
+        "usage": dict.fromkeys(USAGE_KEYS, 0),
+        "ctx_overflow": False,
+        "calls": [],
+    }
+
+
+def usage_of(response) -> dict:
+    """The token and timing counters of one Ollama reply; missing ones are 0."""
+    return {k: (response.get(k) or 0) for k in USAGE_KEYS}
+
+
+def _plain(obj):
+    """JSON-safe copy; the ollama client returns pydantic objects."""
+    return json.loads(json.dumps(obj, default=lambda o: o.model_dump() if hasattr(o, "model_dump") else str(o)))
+
+
+def record_call(stats: dict, messages: list, reply, response, num_ctx: int) -> dict:
+    """Add one completion to stats and return its usage."""
+    usage = usage_of(response)
+    stats["llm_calls"] += 1
+    for k, v in usage.items():
+        stats["usage"][k] += v
+    if usage["prompt_eval_count"] >= num_ctx - CTX_MARGIN:
+        stats["ctx_overflow"] = True
+    stats["calls"].append({"messages": _plain(messages), "reply": _plain(reply), "usage": usage})
+    return usage
+
+
+def merge_stats(into: dict, other: dict) -> None:
+    """Fold another call record (e.g. the structured retry after a native
+    failure) into a decision-level one."""
+    into["llm_calls"] += other["llm_calls"]
+    for k, v in other["usage"].items():
+        into["usage"][k] += v
+    into["ctx_overflow"] = into["ctx_overflow"] or other["ctx_overflow"]
+    into["calls"].extend(other["calls"])
+    into["repair_used"] = into["repair_used"] or other["repair_used"]
+    into["parse_error"] = into["parse_error"] or other["parse_error"]
 
 
 def render_feedback_block(previous_feedback: dict | None) -> str:
@@ -93,11 +145,19 @@ class LLMAgent:
         keep_alive: str = "10m",
         request_timeout_s: float = 30.0,
         max_repair_retries: int = 1,
+        seed: int | None = None,
+        num_ctx: int = 8192,
+        think: bool | None = None,
     ):
         self.model = model
         self.temperature = temperature
         self.keep_alive = keep_alive
         self.max_repair_retries = max_repair_retries
+        self.seed = seed
+        self.num_ctx = num_ctx
+        self.think = think
+        self.last_usage: dict | None = None
+        self.last_stats: dict = new_stats()
         self._client = ollama.Client(host=host, timeout=request_timeout_s)
         self._system_prompt = load_system_prompt()
 
@@ -110,6 +170,19 @@ class LLMAgent:
     @property
     def system_prompt(self) -> str:
         return self._system_prompt
+
+    @property
+    def options(self) -> dict:
+        """The Ollama options sent with every call."""
+        opts = {"temperature": self.temperature, "num_ctx": self.num_ctx}
+        if self.seed is not None:
+            opts["seed"] = self.seed
+        return opts
+
+    @property
+    def chat_kwargs(self) -> dict:
+        """Extra chat() arguments shared by structured and native calls."""
+        return {} if self.think is None else {"think": self.think}
 
     def propose(
         self, state: dict, goals: dict, history: dict, previous_feedback: dict | None = None
@@ -128,24 +201,28 @@ class LLMAgent:
             {"role": "user", "content": build_user_prompt(state, goals, history, previous_feedback)},
         ]
         last_error = None
-        for _ in range(self.max_repair_retries + 1):
-            raw = self._complete(messages)
+        self.last_stats = stats = new_stats()
+        for attempt in range(self.max_repair_retries + 1):
+            raw = self._complete(messages, stats)
             try:
                 return parse_decision(raw)
             except DecisionParseError as e:
                 last_error = e
+                stats["parse_error"] = stats["parse_error"] or str(e)
+                stats["repair_used"] = attempt < self.max_repair_retries
                 messages.append({"role": "assistant", "content": raw})
                 messages.append({"role": "user", "content": REPAIR_PROMPT_TEMPLATE.format(error=e)})
         raise last_error
 
-    def _complete(self, messages: list) -> str:
+    def _complete(self, messages: list, stats: dict | None = None) -> str:
         try:
             response = self._client.chat(
                 model=self.model,
                 messages=messages,
                 format="json",
                 keep_alive=self.keep_alive,
-                options={"temperature": self.temperature},
+                options=self.options,
+                **self.chat_kwargs,
             )
         except ConnectionError as e:
             # ollama-py raises the builtin ConnectionError when the host is
@@ -157,4 +234,30 @@ class LLMAgent:
             # separately. A slow Ollama should fail like a refused one
             # rather than kill the run.
             raise OllamaUnavailableError(f"Ollama request failed: {e}") from e
-        return response["message"]["content"]
+        content = response["message"]["content"]
+        if stats is not None:
+            self.last_usage = record_call(stats, messages, content, response, self.num_ctx)
+        return content
+
+
+class FakeLLMAgent:
+    """Stands in for LLMAgent on CPU-only runs: answers with the rule-based
+    decision and reports fixed usage."""
+
+    model = "fake"
+    temperature = 0.0
+    num_ctx = 8192
+    system_prompt = ""
+
+    def __init__(self):
+        self.last_stats = new_stats()
+        self._rules = RuleBasedController()
+
+    def propose(self, state, goals, history, previous_feedback=None) -> Decision:
+        heating_c, cooling_c = self._rules.decide(state)
+        messages = [{"role": "user", "content": build_user_prompt(state, goals, history, previous_feedback)}]
+        reply = {"reasoning": "fake agent", "heating_c": heating_c, "cooling_c": cooling_c}
+        fake = {"prompt_eval_count": 100, "eval_count": 20, "total_duration": 0, "load_duration": 0}
+        self.last_stats = new_stats()
+        record_call(self.last_stats, messages, json.dumps(reply), fake, self.num_ctx)
+        return Decision(heating_c=heating_c, cooling_c=cooling_c, reasoning="fake agent")

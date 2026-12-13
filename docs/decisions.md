@@ -411,3 +411,46 @@ several consecutive start-up decisions, so no separate start-up label is
 needed. Re-check on the LLM runs in P6; if more than decisions 0-1 are
 affected, extend the single warm-up window to cover them for the
 intervention, autonomy and comfort metrics too.
+
+### Decision instrumentation
+
+Facts checked against the installed packages (ollama 0.6.2, mcp 1.28.1):
+
+- `Client.chat` takes `think` as a keyword and `options` as a dict. `num_ctx`
+  and `seed` go in `options`; `think` is sent only when set.
+- Replies are subscriptable and support `.get`, so the usage counters
+  (`prompt_eval_count`, `eval_count`, `total_duration`, `load_duration`) are
+  read with `.get(k) or 0`. Tool-call messages are pydantic objects and are
+  converted with `model_dump` before they are written to the prompt log.
+- A FastMCP tool whose arguments fail validation does not raise on the client:
+  `call_tool` returns an error result (`isError` true). `_call` turns that into
+  `ToolCallError`. In structured mode the runner then submits the rule-based
+  decision instead and logs the source as `fallback-malformed-output`; in
+  native mode it counts as a `tool_error`.
+- Field ranges on the tools (0-50 C for setpoints, 1-24 for history hours) are
+  sanity limits, not the guardrail bounds. The guardrail still clamps inside
+  them.
+
+Log layout per run directory:
+
+- `decisions.jsonl` (plant side) gains `decision_source` (`client` or
+  `deadline_fallback`; null for controllers that are not the MCP bridge),
+  `rule_ids` (parallel to `guardrail_notes`) and `decision_interval_min`.
+- `agent_events.jsonl` (runner side), one line per decision, keyed by
+  `sim_datetime`, which equals `timestamp` in `decisions.jsonl`. Fields:
+  `source`, `latency_s` (from the runner seeing the decision pending to the
+  write returning), `llm_calls`, `repair_used`, `parse_error` (first failure),
+  `native_error_kind`, `usage` (summed over calls), `ctx_overflow` (a prompt of
+  at least `num_ctx - 16` tokens), `write_accepted`, `late` (write refused
+  because nothing was pending). A decision the runner gives up on after two
+  failed reads has `source` `skipped-read-failure` and no write; the server's
+  deadline fallback then applies it, so the matching `decisions.jsonl` line has
+  `decision_source` `deadline_fallback`.
+- `prompts.jsonl.gz`, one line per decision with every call's exact messages,
+  reply and usage. Each line is appended as its own gzip member, so the file
+  reads as one stream.
+
+Token cost uses `prompt_eval_count` and `eval_count` from the reply (no
+tokenizer path, per the earlier cache check). `--seed` is not yet wired to the
+Ollama `seed` option; `LLMAgent(seed=...)` exists and the sweep harness will
+pass it.

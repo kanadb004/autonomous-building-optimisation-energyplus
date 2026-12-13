@@ -14,8 +14,10 @@ import queue as _queue
 import sys
 from collections import defaultdict
 from pathlib import Path
+from typing import Annotated
 
 from mcp.server.fastmcp import FastMCP
+from pydantic import Field
 
 from abms import config
 
@@ -94,7 +96,7 @@ def build_server(
         }
 
     @mcp.tool()
-    def get_recent_history(hours: int = 24) -> dict:
+    def get_recent_history(hours: Annotated[int, Field(ge=1, le=24)] = 24) -> dict:
         """Hourly history for the last `hours` sim-hours.
 
         Per hour: mean zone temperature (C), mean outdoor temperature (C),
@@ -178,7 +180,11 @@ def build_server(
         }
 
     @mcp.tool()
-    def set_zone_setpoints(heating_c: float, cooling_c: float, reasoning: str = "") -> dict:
+    def set_zone_setpoints(
+        heating_c: Annotated[float, Field(ge=0, le=50)],
+        cooling_c: Annotated[float, Field(ge=0, le=50)],
+        reasoning: str = "",
+    ) -> dict:
         """Submit heating and cooling setpoints (deg C, all zones).
 
         Only valid while get_building_state reports awaiting_decision:

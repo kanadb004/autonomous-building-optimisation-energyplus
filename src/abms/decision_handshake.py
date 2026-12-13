@@ -38,6 +38,8 @@ class DecisionHandshake:
         # Reasoning from the most recent decision, picked up by
         # MCPBridgeController for the decision log. None on the fallback path.
         self.last_reasoning: str | None = None
+        # "client" or "deadline_fallback", set alongside last_reasoning.
+        self.last_source: str | None = None
 
     @property
     def awaiting_decision(self) -> bool:
@@ -62,6 +64,7 @@ class DecisionHandshake:
             try:
                 decision = pending.reply_queue.get(timeout=self.timeout_s)
                 self.last_reasoning = pending.reasoning
+                self.last_source = "client"
             except queue.Empty:
                 self.timeout_count += 1
                 print(
@@ -73,6 +76,7 @@ class DecisionHandshake:
                 )
                 decision = fallback()
                 self.last_reasoning = None
+                self.last_source = "deadline_fallback"
             with self._lock:
                 self._result_target = pending
             return decision

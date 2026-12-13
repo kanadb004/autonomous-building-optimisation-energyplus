@@ -18,10 +18,12 @@ class MCPBridgeController(Controller):
         # Read straight after decide() so the client's reasoning reaches
         # decisions.jsonl. None on the fallback path.
         self.last_reasoning = None
+        self.last_source = None
 
     def decide(self, snapshot: dict):
         decision = self.handshake.request_decision(
             snapshot, fallback=lambda: self.fallback_controller.decide(snapshot)
         )
         self.last_reasoning = self.handshake.last_reasoning
+        self.last_source = self.handshake.last_source
         return decision
