@@ -486,8 +486,8 @@ the pieces below).
   error, no schema rejection, accepted and on-time write, no guardrail rule
   (`shadow_rule_ids` for the shadow variant), and `decision_source` not
   `deadline_fallback`. `skipped-read-failure` is never autonomous. A plant clip
-  is not logged because the guardrail limits equal the plant action space, so
-  that term of the definition is always false.
+  is logged only in the no-guardrail arm (see "Ablation arms"); with the
+  guardrail on, its limits equal the plant action space, so it cannot fire.
 - Events gained `model` (`fake` for `--fake-llm`; aggregation must refuse
   those runs, `decision_metrics` reports `fake_run`) and `schema_rejected`
   (the typed tool schema refused the write). Schema rejections are logged as
@@ -633,3 +633,94 @@ the median, not tail estimates.
   (10.5 days) instead of 260. The native study line (33 s per decision) is
   unchanged and still an assumption. gemma4:e4b is still the slowest model
   and the biggest uncertainty: each extra 10 s per decision adds 8.4 h.
+
+## Ablation arms and telemetry encodings
+
+Flags on `agent_runner` (passed through to the server where they apply):
+`--seed`, `--no-guardrail`, `--no-fallback`, `--encoding
+{json_pretty,json_compact,markdown,toon,raw}`, `--precision N`, `--num-ctx N`.
+`--seed` now reaches the Ollama `seed` option of every call, warm-up included;
+the qwen3 tags sample at temperature 0.7, so unseeded runs were not repeatable.
+The greedy controller runs through `scripts/paper/run_plant_week.py greedy`.
+
+- **No guardrail.** The request is written as is. The rules still run, for the
+  log only: each decision gets `shadow_rule_ids`, `shadow_notes` and
+  `plant_clip`. The outcome shares and `shadow_autonomy_rate_pct` use the
+  shadow rules, so a decision a rule would have touched counts as
+  `guardrail_modified`, and one with no shadow rule as `autonomous`. The tool
+  schema (0-50 C) and the reply schema (types only) stay on. The plant's
+  action space (heating 12-23.25, cooling 23.25-30) is not the guardrail; a
+  request outside it is clipped by the plant and logged as `plant_clip`, which
+  disqualifies the decision from `autonomous` (it counts as `guardrail_modified`
+  in the outcome shares). RBC5Zone also bypasses the guardrail, so its
+  decisions now carry the shadow fields too.
+- **No fallback.** No repair retry (`max_repair_retries` 0) and no substitute
+  policy: a truncated or unparseable reply goes straight to holding the setpoints
+  already in force. The server's deadline fallback is `HoldLastController`
+  (returns None, so the runner re-writes the applied values), and the runner's
+  own substitute submits `current_setpoints` from the state it read. Both log
+  as `fallback` in the outcome shares (`deadline_fallback` source, or an event
+  source starting with `fallback-`).
+- **Greedy.** Always asks for heating_min and cooling_max of the active limits;
+  the guardrail does the rest. One day, mixed winter, seed 0: 103.7 kWh against
+  124.6 kWh for the same day with qwen2.5:3b (toon).
+- **Encodings.** `encode(payload, encoding, precision)` in `abms/encodings.py`.
+  `json_pretty` is the previous `indent=2`; `json_compact` drops whitespace;
+  `markdown` writes a bullet list and a table per list of rows; `toon` writes
+  `key: value` lines, nested by indentation, with one header
+  (`hourly[6]{hour,...}:`) and CSV rows per list of uniform dicts; `raw` is
+  `json_pretty` with the plant's own 15-minute rows instead of hourly means
+  (`get_recent_history(raw=true)`, without `run_id` and `mode`). `precision=1`
+  rounds floats only. Only the user prompt changes: the system prompt, the reply
+  schema and the closing instruction are the same, and native mode keeps JSON
+  tool results.
+
+**Prompt size by encoding.** One fixed decision state (mixed winter, 13:00,
+six hours of history), the complete prompt as qwen2.5:3b counts it
+(`prompt_eval_count` from a real call, `num_ctx` 32768). The system prompt and
+instructions are about 1,185 tokens of every total, so the data part is the
+total minus that.
+
+| Encoding | Precision | User chars | Prompt tokens | Data tokens | vs json_pretty |
+|---|---|---|---|---|---|
+| json_pretty | full | 4,500 | 3,021 | 1,836 | 100% |
+| json_pretty | 1 | 4,026 | 2,547 | 1,362 | 74% |
+| json_compact | full | 3,255 | 2,620 | 1,435 | 78% |
+| json_compact | 1 | 2,781 | 2,146 | 961 | 52% |
+| markdown | full | 2,752 | 2,558 | 1,373 | 75% |
+| markdown | 1 | 2,278 | 2,084 | 899 | 49% |
+| toon | full | 2,673 | 2,502 | 1,317 | 72% |
+| toon | 1 | 2,199 | 2,028 | 843 | 46% |
+| raw | full | 23,889 | 12,265 | 11,080 | 603% |
+| raw | 1 | 20,821 | 9,197 | 8,012 | 436% |
+
+Compact encodings cut the data part by 25-55% but the whole prompt by only
+15-33%, because the fixed 1,185 tokens stay. Characters overstate the saving:
+toon is 41% fewer characters than json_pretty and 17% fewer tokens, since digits
+tokenize one by one. Raw is four to six times the structured prompt.
+
+**Raw context.** Over a three-day fake-LLM run with `raw` (74 prompts), the
+longest prompt was 24,113 characters, 11,278 tokens (qwen2.5:3b; qwen3:4b
+11,259); the fixed-state prompt above is 12,265. With the 400-token reply the
+largest need is about 12.7k, so raw cells run with `--num-ctx 16384` (next power
+of two). Ollama's default and the repo's 8192 would truncate them. The
+cost is time: the longest prompt took 118 s to evaluate on qwen2.5:3b and 191 s
+on qwen3:4b with nothing else running. That is above the 90 s request timeout and
+120 s handshake deadline of this platform, and the model that the encoding study
+uses is the slower one. A raw one-day run on qwen2.5:3b (precision 1, request
+timeout 300 s, deadline 400 s) had per-call p50 67.7 s, p95 75.4 s, max prompt
+9,265 tokens, no truncation.
+
+**One-day checks** (mixed winter, seed 0, window 24 decisions, no NaN in the
+summary):
+
+| Run | Outcome shares (auto / repaired / guardrail / fallback) | Notes |
+|---|---|---|
+| no-guardrail, fake LLM | 87.5 / 0 / 12.5 / 0 | shadow autonomy 87.5%, shadow intervention rate 12.5% |
+| no-fallback, fake LLM | 87.5 / 0 / 12.5 / 0 | no failure to exercise the hold |
+| hold-last forced (deadline 1 ms) | 0 / 0 / 0 / 100 | 24 deadline substitutes, applied 12.8 / 30.0 held from the reset |
+| qwen2.5:3b, toon | 66.7 / 0 / 33.3 / 0 | call p50 14.0 s, p95 15.2 s (json_pretty: 18.6 / 20.5) |
+| qwen2.5:3b, raw, precision 1 | 79.2 / 0 / 20.8 / 0 | call p50 67.7 s, p95 75.4 s |
+
+The greedy run has no decision events; it logs 24 decisions in the window.
+These are single-seed, one-day checks of the plumbing, not comparisons.
