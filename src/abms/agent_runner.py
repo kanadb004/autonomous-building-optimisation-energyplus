@@ -22,7 +22,7 @@ from pathlib import Path
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from abms import config
+from abms import config, metrics
 from abms.controllers.llm_agent import (
     FakeLLMAgent,
     LLMAgent,
@@ -30,6 +30,7 @@ from abms.controllers.llm_agent import (
     merge_stats,
     new_stats,
     record_call,
+    strip_think,
 )
 from abms.controllers.rulebased import RuleBasedController
 from abms.decision_parsing import DecisionParseError
@@ -45,7 +46,9 @@ STALL_TIMEOUT_S = 120.0
 # Cap on tool-calling rounds per decision, so a model that never calls
 # set_zone_setpoints can't hang the loop.
 NATIVE_MAX_ROUNDS = 6
-# Native decisions take 2-4 completions, which can outlast the usual 60s
+# Structured handshake deadline for the Mac platform; see llm_agent.request_timeout_s.
+STRUCTURED_TIMEOUT_S = 120.0
+# Native decisions take 2-4 completions, which can outlast the usual
 # handshake timeout, so native sessions start the server with a bigger one.
 NATIVE_TIMEOUT_S = 180.0
 
@@ -135,6 +138,7 @@ async def run_native_decision(
     ]
 
     for _ in range(max_rounds):
+        call_started = time.monotonic()
         try:
             response = ollama_client.chat(
                 model=model,
@@ -147,7 +151,8 @@ async def run_native_decision(
             raise NativeToolCallError("chat_error", f"native chat call failed: {e}") from e
 
         message = response["message"]
-        record_call(stats, messages, message, response, options["num_ctx"])
+        record_call(stats, messages, message, response, options["num_ctx"], time.monotonic() - call_started)
+        stats["think_chars"] += strip_think(message.get("content") or "")[1]
         tool_calls = message.get("tool_calls") or []
         if not tool_calls:
             raise NativeToolCallError("no_tool_call", "model returned no tool call")
@@ -249,6 +254,8 @@ async def run_agent_session(
     climate: str = "mixed",
     season: str = "winter",
     seed: int = 0,
+    period_days: float | None = None,
+    warmup: bool = True,
 ) -> dict:
     """Run one AI-controlled simulation to completion.
 
@@ -294,6 +301,22 @@ async def run_agent_session(
     events_path.unlink(missing_ok=True)
     prompts_path.unlink(missing_ok=True)
 
+    # The model is loaded before the server starts, so the first decision does
+    # not pay for it and no handshake deadline runs meanwhile.
+    warmup_s = llm_agent.warmup() if warmup else None
+    metrics.write_run_config(
+        out_dir,
+        period_days=period_days,
+        decision_interval_min=decision_interval_minutes,
+        model=llm_agent.model,
+        mode=mode,
+        plant=plant,
+        climate=climate,
+        season=season,
+        seed=seed,
+        warmup_s=warmup_s,
+    )
+
     decisions_made = 0
     llm_decisions = 0
     fallback_decisions = 0
@@ -312,6 +335,9 @@ async def run_agent_session(
             "source": source,
             "latency_s": round(time.monotonic() - started, 3),
             "llm_calls": stats["llm_calls"],
+            "calls": stats["call_log"],
+            "think_chars": stats["think_chars"],
+            "truncated": stats["truncated"],
             "repair_used": stats["repair_used"],
             "parse_error": stats["parse_error"],
             "native_error_kind": None,
@@ -488,6 +514,7 @@ async def run_agent_session(
         "native_decisions": native_decisions,
         "native_fallback_decisions": native_fallback_decisions,
         "skipped_decisions": skipped_decisions,
+        "warmup_s": warmup_s,
     }
 
 
@@ -503,9 +530,13 @@ def build_llm_agent(overrides: dict | None = None) -> tuple[LLMAgent, int, str]:
     history_hours = cfg.pop("history_hours")
     mode = cfg.pop("mode", "structured")
     models = cfg.pop("models", None) or {}
-    think = models.get(cfg["model"], {}).get("think")
+    per_model = dict(models.get(cfg["model"], {}))
+    think = per_model.pop("think", None)
     if think is not None:
         cfg.setdefault("think", think)
+    if per_model:
+        # Sampling settings the model's vendor recommends (temperature, top_p, top_k).
+        cfg.setdefault("sampling", per_model)
     return LLMAgent(**cfg), history_hours, mode
 
 
@@ -529,6 +560,8 @@ def main(argv=None) -> int:
     parser.add_argument("--season", choices=["winter", "summer"], default="winter")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--fake-llm", action="store_true", help="Answer with the rule-based decision; no Ollama.")
+    parser.add_argument("--request-timeout-s", type=float, default=None, help="Overrides llm_agent.request_timeout_s.")
+    parser.add_argument("--no-warmup", action="store_true", help="Skip the throwaway model-load call before the run.")
     args = parser.parse_args(argv)
     if args.fake_llm and args.mode == "native":
         parser.error("--fake-llm only supports structured mode")
@@ -538,10 +571,11 @@ def main(argv=None) -> int:
     if args.fake_llm:
         llm_agent, history_hours, config_mode = FakeLLMAgent(), cfg["llm_agent"]["history_hours"], "structured"
     else:
-        llm_agent, history_hours, config_mode = build_llm_agent()
+        overrides = {"request_timeout_s": args.request_timeout_s} if args.request_timeout_s else None
+        llm_agent, history_hours, config_mode = build_llm_agent(overrides)
     mode = args.mode or config_mode
-    # Native mode needs the longer timeout; structured keeps the 60s default.
-    timeout_s = args.timeout_s if args.timeout_s is not None else (NATIVE_TIMEOUT_S if mode == "native" else 60.0)
+    # Native mode needs the longer timeout; structured keeps its own default.
+    timeout_s = args.timeout_s if args.timeout_s is not None else (NATIVE_TIMEOUT_S if mode == "native" else STRUCTURED_TIMEOUT_S)
     max_decisions = expected_decision_count(args.period_days, decision_interval) + 2  # small buffer
 
     report = asyncio.run(
@@ -560,6 +594,8 @@ def main(argv=None) -> int:
             climate=args.climate,
             season=args.season,
             seed=args.seed,
+            period_days=args.period_days,
+            warmup=not args.no_warmup,
         )
     )
     print(json.dumps(report, indent=2))

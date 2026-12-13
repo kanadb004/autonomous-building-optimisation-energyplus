@@ -65,6 +65,11 @@ def run_single(
     runner.join()
     if runner.fatal_error:
         raise RuntimeError(f"Simulation ({mode}) failed:\n{runner.fatal_error}")
+    runperiod = plant_kwargs.get("runperiod")
+    if runperiod:
+        d0, m0, y0, d1, m1, y1 = runperiod
+        days = (datetime.date(y1, m1, d1) - datetime.date(y0, m0, d0)).days + 1
+        metrics.write_run_config(run_dir, period_days=days, decision_interval_min=decision_interval_minutes)
     return run_dir
 
 
@@ -75,7 +80,7 @@ def run_ai(
     idf_path=DEFAULT_IDF,
     epw_path=DEFAULT_EPW,
     decision_interval_minutes: int | None = None,
-    timeout_s: float = 60.0,
+    timeout_s: float = agent_runner.STRUCTURED_TIMEOUT_S,
 ) -> Path:
     """Run the AI-controlled simulation and return its telemetry dir.
 
@@ -98,6 +103,7 @@ def run_ai(
             max_decisions=max_decisions,
             llm_agent=llm_agent,
             history_hours=history_hours,
+            period_days=period_days,
         )
     )
     return run_dir

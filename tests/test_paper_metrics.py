@@ -8,6 +8,7 @@ from abms.metrics import (
     classify_failures,
     comfort_kelvin_hours,
     decision_metrics,
+    decision_outcome,
     discomfort_zone_hours,
     is_autonomous,
     peak_metrics,
@@ -243,9 +244,9 @@ def test_decision_metrics_counts(tmp_path):
 
 def test_invalid_output_rate_uses_llm_call_decisions(tmp_path):
     m = decision_metrics(sample_run(tmp_path), 60)
-    # Called: t0-t4, t7 (6 decisions); invalid: t3 and t4.
+    # Called: t0-t4, t7 (6 decisions); invalid: t3 and t4, over all 8 decisions.
     assert m["llm_call_decisions"] == 6
-    assert m["invalid_output_rate_pct"] == pytest.approx(100.0 * 2 / 6)
+    assert m["invalid_output_rate_pct"] == pytest.approx(100.0 * 2 / 8)
 
 
 def test_latency_is_warm_and_excludes_first_and_callless(tmp_path):
@@ -308,3 +309,142 @@ def test_paper_summary_without_events(tmp_path):
     assert s["comfort_kelvin_hours"] > 0
     assert s["peak_warmup_hours"] == 2.0
     assert all(math.isfinite(v) for v in (s["comfort_kelvin_hours"], s["discomfort_zone_hours"], s["ppd_exceedance_zone_hours"]))
+
+
+# ---- outcome breakdown ----
+
+
+def test_outcome_shares_sum_to_100_over_all_decisions(tmp_path):
+    m = decision_metrics(sample_run(tmp_path), 60)
+    shares = {k: m[f"outcome_{k}_pct"] for k in ("autonomous", "repaired", "guardrail_modified", "fallback")}
+    assert sum(shares.values()) == pytest.approx(100.0)
+    # t0, t1 autonomous; t2 guardrail; t3 repaired; t4-t7 fallback (malformed, skipped, unavailable, late).
+    assert shares == {"autonomous": 25.0, "guardrail_modified": 12.5, "repaired": 12.5, "fallback": 50.0}
+    assert m["outcome_autonomous_pct"] == m["autonomy_rate_pct"]
+
+
+@pytest.mark.parametrize("shadow", [False, True])
+def test_outcome_is_autonomous_exactly_when_is_autonomous(shadow):
+    entries = [entry(), entry(rules=["bounds"]), entry(source="deadline_fallback"), entry(source=None)]
+    if shadow:
+        for e in entries:
+            e["shadow_rule_ids"] = list(e["rule_ids"])
+    events = [
+        event(),
+        event(source="llm-native"),
+        event(source="structured-after-native-failure"),
+        event(repair_used=True),
+        event(parse_error="x"),
+        event(truncated=True),
+        event(native_error_kind="no_tool_call"),
+        event(source="fallback-malformed-output"),
+        event(source="skipped-read-failure"),
+        event(schema_rejected=True),
+        event(late=True),
+        event(write_accepted=False),
+        event(write_accepted=None),
+        None,
+    ]
+    for d in entries + [None]:
+        for ev in events:
+            assert (decision_outcome(d, ev, shadow) == "autonomous") == is_autonomous(d, ev, shadow)
+
+
+def test_outcome_precedence():
+    guarded = entry(rules=["max_step"])
+    assert decision_outcome(guarded, event(repair_used=True)) == "guardrail_modified"
+    assert decision_outcome(guarded, event(late=True)) == "fallback"
+    assert decision_outcome(entry(), event(source="structured-after-native-failure")) == "repaired"
+
+
+# ---- fixed metric window ----
+
+
+def write_telemetry(run, stamps):
+    import csv
+
+    from abms.telemetry import FIELDNAMES
+
+    with open(run / "telemetry.csv", "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=FIELDNAMES)
+        w.writeheader()
+        for ts in stamps:
+            r = row(ts, [21.0] * 5, [1] * 5, kwh=1.0)
+            w.writerow({k: r.get(k, 0.0) for k in FIELDNAMES})
+
+
+def hourly_run(tmp_path, hours, window_days=1):
+    """Hourly decisions/events and 15-min telemetry (stamped at interval end) for `hours` hours."""
+    from datetime import datetime, timedelta
+
+    t0 = datetime(2020, 1, 14)
+    pairs = [(entry((t0 + timedelta(hours=h, minutes=15)).isoformat()), event((t0 + timedelta(hours=h, minutes=15)).isoformat())) for h in range(hours)]
+    write_run(tmp_path, pairs)
+    write_telemetry(tmp_path, [(t0 + timedelta(minutes=15 * (k + 1))).isoformat() for k in range(4 * hours)])
+    (tmp_path / "run_config.json").write_text(json.dumps({"period_days": window_days}))
+    return tmp_path
+
+
+def test_window_cuts_runner_overrun(tmp_path):
+    run = hourly_run(tmp_path, 26)  # the runner took two decisions too many
+    s = metrics.paper_summary(run, BANDS, None)
+    assert s["n_decisions"] == 24 and s["decisions"]["decisions"] == 24
+    assert s["window_start"] == "2020-01-14T00:00:00" and s["window_end"] == "2020-01-15T00:00:00"
+    assert s["first_timestep"] == "2020-01-14T00:15:00" and s["last_timestep"] == "2020-01-15T00:00:00"
+    assert s["zone_timesteps"] == 96
+
+
+def test_window_equal_across_arms_with_and_without_events(tmp_path):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    a = hourly_run(tmp_path / "a", 24)
+    b = hourly_run(tmp_path / "b", 26)
+    (b / "agent_events.jsonl").unlink()
+    sa, sb = metrics.paper_summary(a, BANDS, None), metrics.paper_summary(b, BANDS, None)
+    for key in ("window_start", "window_end", "n_decisions", "first_timestep", "last_timestep", "zone_timesteps"):
+        assert sa[key] == sb[key]
+
+
+def test_explicit_window_arguments_win(tmp_path):
+    run = hourly_run(tmp_path, 26)
+    s = metrics.paper_summary(run, BANDS, None, window_start="2020-01-14T12:00:00", window_days=0.5)
+    assert s["n_decisions"] == 12 and s["window_end"] == "2020-01-15T00:00:00"
+
+
+def test_no_window_length_keeps_everything(tmp_path):
+    run = hourly_run(tmp_path, 26)
+    (run / "run_config.json").unlink()
+    s = metrics.paper_summary(run, BANDS, None)
+    assert s["n_decisions"] == 26 and s["window_start"] is None
+
+
+# ---- per-call latency ----
+
+
+def test_per_call_latency_cold_and_warm(tmp_path):
+    def call(lat, pe=2e9, ev=1e9):
+        return {"latency_s": lat, "prompt_eval_count": 1000, "prompt_eval_duration": int(pe), "eval_duration": int(ev)}
+
+    pairs = [
+        (entry("2020-01-14T00:00:00"), event("2020-01-14T00:00:00", latency_s=20.0, llm_calls=2, calls=[call(14.4), call(5.0)])),
+        (entry("2020-01-14T01:00:00"), event("2020-01-14T01:00:00", latency_s=8.0, calls=[call(8.0)])),
+        (entry("2020-01-14T02:00:00"), event("2020-01-14T02:00:00", latency_s=10.0, calls=[call(10.0)])),
+    ]
+    m = decision_metrics(write_run(tmp_path, pairs), 60)
+    assert m["call_latency_cold_s"] == 14.4
+    assert m["call_latency_p50_s"] == pytest.approx(8.0)  # warm: 5, 8, 10
+    assert m["call_prompt_eval_p50_s"] == pytest.approx(2.0)
+    assert m["calls_per_decision_mean"] == pytest.approx(4 / 3)
+
+
+def test_events_without_call_log_give_nan_not_errors(tmp_path):
+    m = decision_metrics(sample_run(tmp_path), 60)
+    assert math.isnan(m["call_latency_cold_s"]) and math.isnan(m["call_latency_p50_s"])
+
+
+def test_truncated_counts_as_malformed_and_repaired(tmp_path):
+    e = event(truncated=True)
+    assert "malformed_call" in classify_failures(entry(), e, True)
+    assert decision_outcome(entry(), e) == "repaired" and not is_autonomous(entry(), e)
+    m = decision_metrics(write_run(tmp_path, [(entry(), e)]), 60)
+    assert m["truncated_decisions"] == 1 and m["outcome_repaired_pct"] == 100.0

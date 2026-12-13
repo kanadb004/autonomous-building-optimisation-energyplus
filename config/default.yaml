@@ -47,10 +47,12 @@ llm_agent:
   model: qwen2.5:3b-instruct
   host: http://localhost:11434
   temperature: 0.2
-  # A full prompt takes about 17-26s on this machine. The margin is
-  # generous so a slow decision falls back cleanly instead of hanging.
-  request_timeout_s: 45
-  keep_alive: "10m"
+  # Mac platform value, the same for every model: twice the slowest
+  # fault-free per-call p95 measured so far (qwen3:4b, 44.2 s) rounded up.
+  # The structured handshake deadline (agent_runner STRUCTURED_TIMEOUT_S) is
+  # longer so the runner's own fallback fires first.
+  request_timeout_s: 90
+  keep_alive: -1
   max_repair_retries: 1
   # Sent with every call. Ollama's default of 4096 silently truncates long
   # prompts, which makes token counts unreliable.
@@ -58,9 +60,11 @@ llm_agent:
   # Per-model overrides. think: false turns off the reasoning phase of
   # Qwen3-style models, which would otherwise dominate the latency.
   models:
-    qwen3:4b: {think: false}
-    qwen3:8b: {think: false}
-    qwen3:14b: {think: false}
+    # Qwen3 non-thinking settings from the vendor; greedy-like decoding
+    # makes it repeat or echo its input.
+    qwen3:4b: {think: false, temperature: 0.7, top_p: 0.8, top_k: 20}
+    qwen3:8b: {think: false, temperature: 0.7, top_p: 0.8, top_k: 20}
+    qwen3:14b: {think: false, temperature: 0.7, top_p: 0.8, top_k: 20}
   history_hours: 6
   # structured prefetches state and asks for one JSON decision, and is what
   # the demo and extended runs used. native lets the model drive its own

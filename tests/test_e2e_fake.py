@@ -22,6 +22,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 EVENT_KEYS = {
     "sim_datetime", "model", "source", "latency_s", "llm_calls", "repair_used", "parse_error",
     "native_error_kind", "usage", "ctx_overflow", "schema_rejected", "write_accepted", "late",
+    "calls", "think_chars", "truncated",
 }
 DECISION_KEYS = {"timestamp", "decision_source", "rule_ids", "decision_interval_min", "applied", "guardrail_notes"}
 
@@ -63,3 +64,37 @@ def test_one_day_fake_run(tmp_path):
     assert finite(summary)
     assert summary["decisions"]["fake_run"] is True
     assert summary["decisions"]["decisions_without_event"] == 0
+
+
+@pytest.mark.energyplus
+def test_rulebased_and_fake_llm_report_the_same_window(tmp_path):
+    eplus = os.environ.get("EPLUS_PATH")
+    if not eplus:
+        pytest.skip("EPLUS_PATH not set")
+    env = {**os.environ, "ENERGYPLUS_DIR": eplus, "PYTHONPATH": f"{REPO_ROOT / 'src'}:{eplus}"}
+    paper = config.load()["paper"]
+    one_day = [1, 14, 1, 14]
+    script = (
+        "import sys; from pathlib import Path; from abms import orchestrator; "
+        "from abms.controllers.rulebased import RuleBasedController; "
+        "from abms.sinergym_plant import runperiod_for_window; "
+        "orchestrator.run_single('rulebased', Path(sys.argv[1]), 'rb', plant='sinergym', "
+        "controller=RuleBasedController(), decision_interval_minutes=60, "
+        f"env_id={paper['climates']['mixed']!r}, seed=0, runperiod=runperiod_for_window({one_day}))"
+    )
+    subprocess.run([sys.executable, "-c", script, str(tmp_path / "rb")], env=env, cwd=tmp_path, check=True, timeout=600)
+    cmd = [
+        sys.executable, "-m", "abms.agent_runner", "--plant", "sinergym", "--climate", "mixed",
+        "--season", "winter", "--seed", "0", "--period-days", "1", "--fake-llm",
+        "--output-dir", str(tmp_path / "fake"), "--timeout-s", "30",
+    ]
+    subprocess.run(cmd, env=env, cwd=tmp_path, check=True, timeout=600)
+
+    thr = paper["peak_demand_kw_threshold_by_climate"]["mixed"]
+    rb = metrics.paper_summary(tmp_path / "rb" / "rulebased", paper["comfort_bands"], thr)
+    fk = metrics.paper_summary(tmp_path / "fake", paper["comfort_bands"], thr)
+    for key in ("window_start", "window_end", "first_timestep", "last_timestep", "n_decisions", "zone_timesteps"):
+        assert rb[key] == fk[key], key
+    assert rb["n_decisions"] == 24
+    assert fk["decisions"]["decisions"] == 24
+    assert finite(fk)

@@ -33,7 +33,7 @@ def test_options_pass_through():
     agent = make_agent([GOOD], temperature=0.1, seed=7, num_ctx=4096)
     agent.propose(STATE, {}, {})
     call = agent._client.calls[0]
-    assert call["options"] == {"temperature": 0.1, "num_ctx": 4096, "seed": 7}
+    assert call["options"] == {"temperature": 0.1, "num_ctx": 4096, "num_predict": 400, "seed": 7}
     assert "think" not in call
 
 
@@ -84,3 +84,85 @@ def test_fake_agent_returns_rulebased_decision():
     assert (decision.heating_c, decision.cooling_c) == (21.0, 24.0)
     assert fake.last_stats["llm_calls"] == 1
     assert fake.last_stats["usage"]["prompt_eval_count"] > 0
+
+
+def test_think_blocks_stripped_before_parsing_and_counted():
+    reply = f"<think>let me reason about it</think>\n{GOOD}"
+    agent = make_agent([reply])
+    decision = agent.propose(STATE, {}, {})
+    assert decision.heating_c == 21.0
+    assert agent.last_stats["think_chars"] == len(reply) - len(GOOD)
+    assert agent.last_stats["repair_used"] is False
+
+
+def test_unclosed_think_block_is_removed():
+    from abms.controllers.llm_agent import strip_think
+
+    assert strip_think("<think>never ends")[0] == ""
+    assert strip_think(GOOD) == (GOOD, 0)
+
+
+def test_call_log_has_latency_and_durations():
+    agent = make_agent([GOOD])
+    agent.propose(STATE, {}, {})
+    (c,) = agent.last_stats["call_log"]
+    assert set(c) == {"latency_s", "prompt_eval_count", "prompt_eval_duration", "eval_duration", "done_reason"}
+    assert c["prompt_eval_count"] == 100 and c["latency_s"] >= 0
+
+
+def test_warmup_is_one_throwaway_call_with_keep_alive_forever():
+    agent = make_agent([GOOD])
+    assert agent.warmup() >= 0
+    (call,) = agent._client.calls
+    assert call["keep_alive"] == -1
+    assert call["options"]["num_ctx"] == agent.num_ctx and call["options"]["num_predict"] == 8
+    assert agent.last_stats["llm_calls"] == 0  # not counted as a decision call
+
+
+def test_warmup_failure_is_not_fatal():
+    agent = make_agent([])
+    agent._client.chat = lambda **kw: (_ for _ in ()).throw(ConnectionError("down"))
+    assert agent.warmup() >= 0
+    assert FakeLLMAgent().warmup() == 0.0
+
+
+def test_structured_calls_send_the_reply_schema_as_format():
+    from abms.controllers.llm_agent import REPLY_SCHEMA
+
+    agent = make_agent([GOOD, GOOD])
+    agent.propose(STATE, {}, {})
+    agent.warmup()
+    assert [c["format"] for c in agent._client.calls] == [REPLY_SCHEMA, REPLY_SCHEMA]
+    assert set(REPLY_SCHEMA["required"]) == {"reasoning", "heating_c", "cooling_c"}
+
+
+def test_sampling_overrides_and_cap_reach_ollama():
+    agent = make_agent([GOOD], sampling={"temperature": 0.7, "top_p": 0.8, "top_k": 20}, seed=3)
+    agent.propose(STATE, {}, {})
+    opts = agent._client.calls[0]["options"]
+    assert (opts["temperature"], opts["top_p"], opts["top_k"], opts["seed"], opts["num_predict"]) == (0.7, 0.8, 20, 3, 400)
+
+
+def test_qwen3_gets_vendor_sampling_and_others_do_not(monkeypatch):
+    from abms import agent_runner
+
+    q3, _, _ = agent_runner.build_llm_agent({"model": "qwen3:4b"})
+    assert q3.think is False and q3.sampling == {"temperature": 0.7, "top_p": 0.8, "top_k": 20}
+    q25, _, _ = agent_runner.build_llm_agent({"model": "qwen2.5:3b-instruct"})
+    assert q25.sampling == {} and q25.options["temperature"] == 0.2
+
+
+def test_length_cut_is_flagged_truncated_and_repaired():
+    agent = make_agent(['{"reasoning": "cut', GOOD])
+    agent._client.done = ["length", "stop"]
+    orig = agent._client.chat
+
+    def chat(**kw):
+        r = orig(**kw)
+        r["done_reason"] = agent._client.done.pop(0)
+        return r
+
+    agent._client.chat = chat
+    agent.propose(STATE, {}, {})
+    assert agent.last_stats["truncated"] is True and agent.last_stats["repair_used"] is True
+    assert [c["done_reason"] for c in agent.last_stats["call_log"]] == ["length", "stop"]
