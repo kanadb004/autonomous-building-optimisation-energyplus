@@ -335,6 +335,7 @@ async def run_agent_session(
             "llm_calls": stats["llm_calls"],
             "calls": stats["call_log"],
             "think_chars": stats["think_chars"],
+            "truncated": stats["truncated"],
             "repair_used": stats["repair_used"],
             "parse_error": stats["parse_error"],
             "native_error_kind": None,
@@ -527,9 +528,13 @@ def build_llm_agent(overrides: dict | None = None) -> tuple[LLMAgent, int, str]:
     history_hours = cfg.pop("history_hours")
     mode = cfg.pop("mode", "structured")
     models = cfg.pop("models", None) or {}
-    think = models.get(cfg["model"], {}).get("think")
+    per_model = dict(models.get(cfg["model"], {}))
+    think = per_model.pop("think", None)
     if think is not None:
         cfg.setdefault("think", think)
+    if per_model:
+        # Sampling settings the model's vendor recommends (temperature, top_p, top_k).
+        cfg.setdefault("sampling", per_model)
     return LLMAgent(**cfg), history_hours, mode
 
 

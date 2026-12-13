@@ -330,7 +330,7 @@ def is_autonomous(entry: dict | None, event: dict | None, shadow: bool = False) 
         return False
     if entry.get("decision_source") not in (None, "client"):
         return False
-    if event.get("repair_used") or event.get("parse_error") or event.get("native_error_kind"):
+    if event.get("repair_used") or event.get("parse_error") or event.get("native_error_kind") or event.get("truncated"):
         return False
     if event.get("schema_rejected") or event.get("late") or event.get("write_accepted") is not True:
         return False
@@ -362,6 +362,7 @@ def decision_outcome(entry: dict | None, event: dict | None, shadow: bool = Fals
         event.get("repair_used")
         or event.get("parse_error")
         or event.get("native_error_kind")
+        or event.get("truncated")
         or event.get("source") == "structured-after-native-failure"
     ):
         return "repaired"
@@ -414,7 +415,9 @@ def classify_failures(entry: dict, event: dict | None, state_occupied: bool) -> 
         elif not state_occupied and _claims_occupied(reasoning):
             found.add("hallucinated_state")
     source = event.get("source")
-    if source != "skipped-read-failure" and (event.get("parse_error") or event.get("native_error_kind")):
+    if source != "skipped-read-failure" and (
+        event.get("parse_error") or event.get("native_error_kind") or event.get("truncated")
+    ):
         found.add("malformed_call")
     if entry.get("decision_source") == "deadline_fallback":
         found.add("timeout")
@@ -571,6 +574,7 @@ def decision_metrics(run_dir, interval_min: float, window_start=None, window_day
         "call_prompt_eval_p50_s": percentile([c["prompt_eval_duration"] / 1e9 for c in warm_calls], 50),
         "call_eval_p50_s": percentile([c["eval_duration"] / 1e9 for c in warm_calls], 50),
         "calls_per_decision_mean": len(calls) / len(called) if called else float("nan"),
+        "truncated_decisions": sum(1 for e in events if e.get("truncated")),
         "think_chars_total": sum(e.get("think_chars", 0) for e in events),
         "prompt_tokens_mean": sum(prompt_tokens) / len(prompt_tokens) if prompt_tokens else float("nan"),
         "completion_tokens_mean": sum(out_tokens) / len(out_tokens) if out_tokens else float("nan"),

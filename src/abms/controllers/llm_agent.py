@@ -23,6 +23,10 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 SYSTEM_PROMPT_PATH = REPO_ROOT / "prompts" / "controller_system.md"
 
 
+# Cap on tokens per completion, for every model: about twice the longest
+# normal reply, so a model that runs away costs seconds, not minutes.
+NUM_PREDICT = 400
+
 USAGE_KEYS = ("prompt_eval_count", "eval_count", "total_duration", "load_duration")
 # A prompt this close to num_ctx may have been truncated by Ollama.
 CTX_MARGIN = 16
@@ -56,6 +60,7 @@ def new_stats() -> dict:
         "usage": dict.fromkeys(USAGE_KEYS, 0),
         "ctx_overflow": False,
         "think_chars": 0,
+        "truncated": False,
         "calls": [],
         "call_log": [],
     }
@@ -82,8 +87,11 @@ def record_call(stats: dict, messages: list, reply, response, num_ctx: int, late
             "prompt_eval_count": usage["prompt_eval_count"],
             "prompt_eval_duration": response.get("prompt_eval_duration") or 0,
             "eval_duration": response.get("eval_duration") or 0,
+            "done_reason": response.get("done_reason"),
         }
     )
+    if response.get("done_reason") == "length":
+        stats["truncated"] = True
     for k, v in usage.items():
         stats["usage"][k] += v
     if usage["prompt_eval_count"] >= num_ctx - CTX_MARGIN:
@@ -102,6 +110,7 @@ def merge_stats(into: dict, other: dict) -> None:
     into["calls"].extend(other["calls"])
     into["call_log"].extend(other["call_log"])
     into["think_chars"] += other["think_chars"]
+    into["truncated"] = into["truncated"] or other["truncated"]
     into["repair_used"] = into["repair_used"] or other["repair_used"]
     into["parse_error"] = into["parse_error"] or other["parse_error"]
 
@@ -173,6 +182,8 @@ class LLMAgent:
         seed: int | None = None,
         num_ctx: int = 8192,
         think: bool | None = None,
+        sampling: dict | None = None,
+        num_predict: int = NUM_PREDICT,
     ):
         self.model = model
         self.temperature = temperature
@@ -181,6 +192,8 @@ class LLMAgent:
         self.seed = seed
         self.num_ctx = num_ctx
         self.think = think
+        self.sampling = dict(sampling or {})
+        self.num_predict = num_predict
         self.last_usage: dict | None = None
         self.last_stats: dict = new_stats()
         self._client = ollama.Client(host=host, timeout=request_timeout_s)
@@ -199,7 +212,8 @@ class LLMAgent:
     @property
     def options(self) -> dict:
         """The Ollama options sent with every call."""
-        opts = {"temperature": self.temperature, "num_ctx": self.num_ctx}
+        opts = {"temperature": self.temperature, "num_ctx": self.num_ctx, "num_predict": self.num_predict}
+        opts.update(self.sampling)
         if self.seed is not None:
             opts["seed"] = self.seed
         return opts

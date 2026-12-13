@@ -335,6 +335,7 @@ def test_outcome_is_autonomous_exactly_when_is_autonomous(shadow):
         event(source="structured-after-native-failure"),
         event(repair_used=True),
         event(parse_error="x"),
+        event(truncated=True),
         event(native_error_kind="no_tool_call"),
         event(source="fallback-malformed-output"),
         event(source="skipped-read-failure"),
@@ -439,3 +440,11 @@ def test_per_call_latency_cold_and_warm(tmp_path):
 def test_events_without_call_log_give_nan_not_errors(tmp_path):
     m = decision_metrics(sample_run(tmp_path), 60)
     assert math.isnan(m["call_latency_cold_s"]) and math.isnan(m["call_latency_p50_s"])
+
+
+def test_truncated_counts_as_malformed_and_repaired(tmp_path):
+    e = event(truncated=True)
+    assert "malformed_call" in classify_failures(entry(), e, True)
+    assert decision_outcome(entry(), e) == "repaired" and not is_autonomous(entry(), e)
+    m = decision_metrics(write_run(tmp_path, [(entry(), e)]), 60)
+    assert m["truncated_decisions"] == 1 and m["outcome_repaired_pct"] == 100.0

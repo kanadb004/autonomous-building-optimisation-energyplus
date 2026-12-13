@@ -22,7 +22,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 EVENT_KEYS = {
     "sim_datetime", "model", "source", "latency_s", "llm_calls", "repair_used", "parse_error",
     "native_error_kind", "usage", "ctx_overflow", "schema_rejected", "write_accepted", "late",
-    "calls", "think_chars",
+    "calls", "think_chars", "truncated",
 }
 DECISION_KEYS = {"timestamp", "decision_source", "rule_ids", "decision_interval_min", "applied", "guardrail_notes"}
 

@@ -58,9 +58,11 @@ llm_agent:
   # Per-model overrides. think: false turns off the reasoning phase of
   # Qwen3-style models, which would otherwise dominate the latency.
   models:
-    qwen3:4b: {think: false}
-    qwen3:8b: {think: false}
-    qwen3:14b: {think: false}
+    # Qwen3 non-thinking settings from the vendor; greedy-like decoding
+    # makes it repeat or echo its input.
+    qwen3:4b: {think: false, temperature: 0.7, top_p: 0.8, top_k: 20}
+    qwen3:8b: {think: false, temperature: 0.7, top_p: 0.8, top_k: 20}
+    qwen3:14b: {think: false, temperature: 0.7, top_p: 0.8, top_k: 20}
   history_hours: 6
   # structured prefetches state and asks for one JSON decision, and is what
   # the demo and extended runs used. native lets the model drive its own
