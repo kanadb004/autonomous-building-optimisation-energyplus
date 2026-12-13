@@ -641,7 +641,8 @@ Flags on `agent_runner` (passed through to the server where they apply):
 {json_pretty,json_compact,markdown,toon,raw}`, `--precision N`, `--num-ctx N`.
 `--seed` now reaches the Ollama `seed` option of every call, warm-up included;
 the qwen3 tags sample at temperature 0.7, so unseeded runs were not repeatable.
-The greedy controller runs through `scripts/paper/run_plant_week.py greedy`.
+The greedy controller is passed to `orchestrator.run_single` like the other
+non-LLM controllers, with the Sinergym limits.
 
 - **No guardrail.** The request is written as is. The rules still run, for the
   log only: each decision gets `shadow_rule_ids`, `shadow_notes` and
