@@ -5,6 +5,8 @@ Reads the telemetry CSVs written by SimulationRunner and compares them.
 
 import csv
 import json
+import math
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -223,3 +225,279 @@ def compare_three(baseline_dir, rulebased_dir, ai_dir, peak_demand_kw_threshold:
 
 def write_summary(summary: dict, output_path) -> None:
     Path(output_path).write_text(json.dumps(summary, indent=2))
+
+
+# ---------------------------------------------------------------------------
+# Paper metrics: seasonal comfort, warm-up-aware peak, decision-level metrics.
+# ---------------------------------------------------------------------------
+
+PPD_LIMIT_PCT = 20.0
+LLM_SOURCES = ("llm", "llm-native", "structured-after-native-failure")
+RUNNER_FALLBACK_SOURCES = ("fallback-ollama-unavailable", "fallback-malformed-output")
+GUARDRAIL_RULES = ("bounds", "max_step", "deadband", "occupied_floor", "occupied_ceiling")
+
+
+def seasonal_band(month: int, bands: dict) -> tuple:
+    """(lo, hi) comfort band in C for a month. bands is the paper.comfort_bands config."""
+    season = "summer" if month in bands["summer_months"] else "winter"
+    return bands[season]["min_c"], bands[season]["max_c"]
+
+
+def _occupied_zone_temps(rows: list):
+    """Yield (month, temp_c) for every occupied zone-timestep."""
+    for r in rows:
+        month = int(r["timestamp"][5:7])
+        for zone in ZONE_NAMES:
+            if float(r[f"zone_occupant_count_{zone}"]) > 0:
+                yield month, float(r[f"zone_temp_c_{zone}"])
+
+
+def comfort_kelvin_hours(rows: list, bands: dict, interval_min: float) -> float:
+    """Sum of the distance outside the seasonal band, in K*h, over occupied zone-timesteps."""
+    dt_h = interval_min / 60.0
+    total = 0.0
+    for month, temp in _occupied_zone_temps(rows):
+        lo, hi = seasonal_band(month, bands)
+        total += max(0.0, lo - temp, temp - hi) * dt_h
+    return total
+
+
+def discomfort_zone_hours(rows: list, bands: dict, interval_min: float) -> float:
+    """Occupied zone-hours outside the seasonal band."""
+    dt_h = interval_min / 60.0
+    count = 0
+    for month, temp in _occupied_zone_temps(rows):
+        lo, hi = seasonal_band(month, bands)
+        if temp < lo or temp > hi:
+            count += 1
+    return count * dt_h
+
+
+def ppd(pmv: float) -> float:
+    """Predicted percentage dissatisfied (ISO 7730), in percent."""
+    return 100.0 - 95.0 * math.exp(-0.03353 * pmv**4 - 0.2179 * pmv**2)
+
+
+def ppd_exceedance_zone_hours(rows: list, interval_min: float, limit_pct: float = PPD_LIMIT_PCT) -> float:
+    """Occupied zone-hours with PPD above limit_pct."""
+    dt_h = interval_min / 60.0
+    count = sum(1 for month, temp in _occupied_zone_temps(rows) if ppd(pmv_for_zone(temp, month)) > limit_pct)
+    return count * dt_h
+
+
+def peak_metrics(rows: list, interval_min: float, threshold_kw: float | None, warmup_hours: float = 2.0) -> dict:
+    """Peak kW, exceedance above the threshold and time above it, ignoring
+    the first warmup_hours of the run (the same window the threshold was
+    derived on)."""
+    kept = rows[int(round(warmup_hours * 60.0 / interval_min)) :]
+    out = {"peak_warmup_hours": warmup_hours}
+    if not kept:
+        out.update(peak_demand_kw=0.0, peak_demand_at=None)
+    else:
+        out["peak_demand_kw"], out["peak_demand_at"] = peak_demand_kw(kept, interval_min)
+    if threshold_kw is not None:
+        kws = [interval_kwh_to_kw(r["hvac_electricity_interval_kwh"], interval_min) for r in kept]
+        above = [kw for kw in kws if kw > threshold_kw]
+        out["peak_exceedance_kwh"] = sum(kw - threshold_kw for kw in above) * interval_min / 60.0
+        out["time_above_threshold_min"] = len(above) * interval_min
+        out["pct_intervals_above_threshold"] = 100.0 * len(above) / len(kws) if kws else 0.0
+    return out
+
+
+def percentile(values: list, q: float) -> float:
+    """Linear-interpolated percentile, q in 0..100."""
+    if not values:
+        return float("nan")
+    xs = sorted(values)
+    pos = (len(xs) - 1) * q / 100.0
+    lo = int(math.floor(pos))
+    hi = min(lo + 1, len(xs) - 1)
+    return xs[lo] + (xs[hi] - xs[lo]) * (pos - lo)
+
+
+def is_autonomous(entry: dict | None, event: dict | None, shadow: bool = False) -> bool:
+    """True if the decision was applied exactly as the model proposed.
+
+    Needs a valid first reply with no repair, an LLM source (no runner or
+    deadline substitute, no native-to-structured switch), no guardrail rule
+    fired (shadow_rule_ids when shadow is set), and an accepted, on-time
+    write. A plant clip would also disqualify it, but none is ever logged:
+    the guardrail limits equal the plant's action space, so it cannot fire.
+    """
+    if entry is None or event is None:
+        return False
+    if event.get("source") not in ("llm", "llm-native"):
+        return False
+    if entry.get("decision_source") not in (None, "client"):
+        return False
+    if event.get("repair_used") or event.get("parse_error") or event.get("native_error_kind"):
+        return False
+    if event.get("schema_rejected") or event.get("late") or event.get("write_accepted") is not True:
+        return False
+    rules = entry.get("shadow_rule_ids") if shadow else entry.get("rule_ids")
+    return not rules
+
+
+_SUBJECT = r"(?:building|zones?|spaces?|rooms?)"
+_UNOCCUPIED_CLAIM = re.compile(
+    rf"\bno (?:zones?|spaces?|one|occupants?)\b[^.]*?\boccupied\b|\bnobody\b|\bno occupants\b"
+    rf"|\b{_SUBJECT}\s+(?:is|are|remains?)\s+(?:currently\s+)?(?:unoccupied|vacant|empty|not occupied)\b",
+    re.I,
+)
+_OCCUPIED_CLAIM = re.compile(rf"\b{_SUBJECT}\s+(?:is|are|remains?)\s+(?:currently\s+)?occupied\b", re.I)
+_ZONE_ID = re.compile(r"\bSPACE\d+-\d+\b", re.I)
+
+
+def _claims_occupied(text: str) -> bool:
+    """A positive "the building is occupied" claim, not "no zones are occupied"."""
+    for m in _OCCUPIED_CLAIM.finditer(text):
+        if not re.search(r"\bno\s+$", text[: m.start()], re.I):
+            return True
+    return False
+
+
+def classify_failures(entry: dict, event: dict | None, state_occupied: bool) -> set:
+    """Failure categories one decision falls in (a decision can have several).
+
+    Names: out_of_range, rate_clipped, hallucinated_state, malformed_call,
+    ignored_goal, timeout, contradictory. Guardrail-based categories apply
+    only to decisions where the model's own proposal was what got checked.
+    """
+    found = set()
+    event = event or {}
+    reasoning = entry.get("reasoning") or ""
+    llm = event.get("source") in LLM_SOURCES
+    rules = set(entry.get("rule_ids") or [])
+    if llm:
+        if "bounds" in rules:
+            found.add("out_of_range")
+        if "max_step" in rules:
+            found.add("rate_clipped")
+        if rules & {"occupied_floor", "occupied_ceiling"}:
+            found.add("ignored_goal")
+        if "deadband" in rules:
+            found.add("contradictory")
+        if any(z.upper() not in ZONE_NAMES for z in _ZONE_ID.findall(reasoning)):
+            found.add("hallucinated_state")
+        elif state_occupied and _UNOCCUPIED_CLAIM.search(reasoning):
+            found.add("hallucinated_state")
+        elif not state_occupied and _claims_occupied(reasoning):
+            found.add("hallucinated_state")
+    source = event.get("source")
+    if source != "skipped-read-failure" and (event.get("parse_error") or event.get("native_error_kind")):
+        found.add("malformed_call")
+    if entry.get("decision_source") == "deadline_fallback":
+        found.add("timeout")
+    if source == "fallback-ollama-unavailable" and re.search(r"time(d)? ?out", reasoning, re.I):
+        found.add("timeout")
+    return found
+
+
+def _read_jsonl(path: Path) -> list:
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def _pct(n: int, d: int) -> float:
+    return 100.0 * n / d if d else 0.0
+
+
+def decision_metrics(run_dir, interval_min: float) -> dict:
+    """Decision-level metrics from decisions.jsonl and agent_events.jsonl.
+
+    Decisions are the rows of decisions.jsonl; each is joined to its event on
+    timestamp == sim_datetime. Token and latency figures cover decisions that
+    made at least one LLM call (fallbacks without a call have zero usage).
+    """
+    run_dir = Path(run_dir)
+    entries = _read_jsonl(run_dir / "decisions.jsonl")
+    events = _read_jsonl(run_dir / "agent_events.jsonl")
+    by_time = {e["sim_datetime"]: e for e in events}
+    pairs = [(d, by_time.get(d["timestamp"])) for d in entries]
+    n = len(entries)
+    entry_times = {d["timestamp"] for d in entries}
+
+    models = sorted({e.get("model") for e in events if e.get("model")})
+    sourced = [(d, e) for d, e in pairs if e and e.get("source") in LLM_SOURCES]
+    intervened = [d for d, _ in sourced if d.get("rule_ids")]
+    rule_counts = dict.fromkeys(GUARDRAIL_RULES, 0)
+    for d in intervened:
+        for rule in set(d["rule_ids"]):
+            rule_counts[rule] = rule_counts.get(rule, 0) + 1
+
+    called = [e for e in events if e.get("llm_calls", 0) > 0]
+    invalid = [e for e in called if e.get("parse_error") or e.get("native_error_kind")]
+    kinds = {}
+    for e in called:
+        if e.get("native_error_kind"):
+            kinds[e["native_error_kind"]] = kinds.get(e["native_error_kind"], 0) + 1
+
+    l1 = sum(1 for e in events if e.get("repair_used"))
+    l2 = sum(1 for e in events if e.get("source") in RUNNER_FALLBACK_SOURCES)
+    l3 = sum(1 for d in entries if d.get("decision_source") == "deadline_fallback")
+    switched = sum(1 for e in events if e.get("source") == "structured-after-native-failure")
+
+    warm = [e["latency_s"] for e in events[1:] if e.get("llm_calls", 0) > 0]
+    prompt_tokens = [e["usage"]["prompt_eval_count"] for e in called]
+    out_tokens = [e["usage"]["eval_count"] for e in called]
+
+    taxonomy = dict.fromkeys(
+        ("out_of_range", "rate_clipped", "hallucinated_state", "malformed_call", "ignored_goal", "timeout", "contradictory"), 0
+    )
+    for d, e in pairs:
+        for name in classify_failures(d, e, bool(d.get("occupied"))):
+            taxonomy[name] += 1
+
+    out = {
+        "model": models[0] if len(models) == 1 else (models or None),
+        "fake_run": "fake" in models,
+        "decisions": n,
+        "events": len(events),
+        "decisions_without_event": sum(1 for _, e in pairs if e is None),
+        "events_without_decision": sum(1 for e in events if e["sim_datetime"] not in entry_times),
+        "llm_sourced_decisions": len(sourced),
+        "intervention_rate_pct": _pct(len(intervened), len(sourced)),
+        "rule_counts": rule_counts,
+        "llm_call_decisions": len(called),
+        "invalid_output_rate_pct": _pct(len(invalid), len(called)),
+        "native_error_kinds": kinds,
+        "schema_rejected_decisions": sum(1 for e in events if e.get("schema_rejected")),
+        "autonomy_rate_pct": _pct(sum(1 for d, e in pairs if is_autonomous(d, e)), n),
+        "fallbacks": {"l1_repair": l1, "l2_runner": l2, "l3_deadline": l3, "native_to_structured": switched},
+        "time_in_fallback_min": (l2 + l3) * interval_min,
+        "late_submits": sum(1 for e in events if e.get("late")),
+        "latency_cold_s": events[0]["latency_s"] if events else float("nan"),
+        "latency_p50_s": percentile(warm, 50),
+        "latency_p95_s": percentile(warm, 95),
+        "latency_p99_s": percentile(warm, 99),
+        "prompt_tokens_mean": sum(prompt_tokens) / len(prompt_tokens) if prompt_tokens else float("nan"),
+        "completion_tokens_mean": sum(out_tokens) / len(out_tokens) if out_tokens else float("nan"),
+        "ctx_overflow_decisions": sum(1 for e in events if e.get("ctx_overflow")),
+        "failures_per_1000": {k: 1000.0 * v / n if n else 0.0 for k, v in taxonomy.items()},
+        "fault_events": len(_read_jsonl(run_dir / "faults.jsonl")),
+    }
+    if any("shadow_rule_ids" in d for d in entries):
+        shadow = [d for d, _ in sourced if d.get("shadow_rule_ids")]
+        out["shadow_intervention_rate_pct"] = _pct(len(shadow), len(sourced))
+        out["shadow_autonomy_rate_pct"] = _pct(sum(1 for d, e in pairs if is_autonomous(d, e, shadow=True)), n)
+    return out
+
+
+def paper_summary(run_dir, bands: dict, peak_threshold_kw: float | None, warmup_hours: float = 2.0) -> dict:
+    """summarize_run plus the seasonal comfort metrics, warm-up-aware peak
+    metrics and (when the run has an event log) the decision metrics."""
+    run_dir = Path(run_dir)
+    rows = load_telemetry(run_dir / "telemetry.csv")
+    summary = summarize_run(run_dir)
+    im = interval_minutes(rows) if rows else DEFAULT_INTERVAL_MINUTES
+    summary.update(
+        comfort_kelvin_hours=comfort_kelvin_hours(rows, bands, im),
+        discomfort_zone_hours=discomfort_zone_hours(rows, bands, im),
+        ppd_exceedance_zone_hours=ppd_exceedance_zone_hours(rows, im),
+        **peak_metrics(rows, im, peak_threshold_kw, warmup_hours),
+    )
+    if (run_dir / "agent_events.jsonl").exists():
+        decision_interval = next((d["decision_interval_min"] for d in _read_jsonl(run_dir / "decisions.jsonl")), im)
+        summary["decisions"] = decision_metrics(run_dir, decision_interval)
+    return summary

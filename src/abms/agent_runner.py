@@ -308,6 +308,7 @@ async def run_agent_session(
     def log_event(sim_datetime, source, started, stats, **extra) -> None:
         event = {
             "sim_datetime": sim_datetime,
+            "model": llm_agent.model,
             "source": source,
             "latency_s": round(time.monotonic() - started, 3),
             "llm_calls": stats["llm_calls"],
@@ -316,6 +317,7 @@ async def run_agent_session(
             "native_error_kind": None,
             "usage": stats["usage"],
             "ctx_overflow": stats["ctx_overflow"],
+            "schema_rejected": False,
             "write_accepted": None,
             "late": False,
         }
@@ -375,6 +377,7 @@ async def run_agent_session(
 
                 source = None
                 write_result = None
+                schema_rejected = False
                 native_attempted = False
                 native_error_kind = None
                 if mode == "native":
@@ -436,6 +439,7 @@ async def run_agent_session(
                         _log(f"[agent_runner] ALERT: write rejected at {state.get('sim_datetime')} -- {e}")
                         stats["parse_error"] = stats["parse_error"] or str(e)[:300]
                         source = "fallback-malformed-output"
+                        schema_rejected = True
                         heating_c, cooling_c = fallback_controller.decide(state)
                         reasoning = f"[{source}] {e}"
                         fallback_decisions += 1
@@ -455,6 +459,7 @@ async def run_agent_session(
                     started,
                     stats,
                     native_error_kind=native_error_kind,
+                    schema_rejected=schema_rejected,
                     write_accepted=accepted,
                     late=not accepted,
                 )
