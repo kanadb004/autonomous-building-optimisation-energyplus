@@ -605,3 +605,31 @@ Decided after the first real run (2026-12-14). Measured on the Mac, Ollama
   about three days to spare if it runs continuously. The largest uncertainty
   is gemma4:e4b: each extra 10 s per decision adds 8.4 h. No prompt shortening
   or cuts are applied.
+
+## Remaining Mac models: phi4-mini and gemma4:e4b
+
+Measured 2026-12-14, Ollama 0.40.22, Mac 16 GB. Five saved prompts from the
+qwen3:4b one-day run (decisions 2, 8, 13, 18 and 23, first call of each), replayed
+with the run settings: reply schema as `format`, `num_predict` 400, `think`
+false, `num_ctx` 8192, temperature 0.2, no client timeout. The first call of
+each model includes loading it.
+
+| Model | Call wall p50 / max (s) | Warm calls (s) | Prompt eval | Generation | Tokens in / out | Truncated | Parsed |
+|---|---|---|---|---|---|---|---|
+| phi4-mini | 17.5 / 29.6 (load 4.0) | 17.3-17.8 | 12.3-13.2 s | 4.6-4.9 s | 2,640 / 44-47 | 0 of 5 | 5 of 5 |
+| gemma4:e4b | 25.0 / 40.6 (load 17.3) | 21.8-25.1 | 15.2-15.7 s | 5.9-9.6 s | 3,290 / 47-53 | 0 of 5 | 5 of 5 |
+
+Prompt evaluation is about 60-70% of every call, as for the other models.
+Gemma's decisions varied (12.0/30.0, 20.0/23.5, 16.0/23.5); none needed repair.
+With five calls per model the "p95" is the maximum, so these are bounds on
+the median, not tail estimates.
+
+- **Deadline.** Twice the slowest call, including the model load, is 81 s for
+  gemma4:e4b and 59 s for phi4-mini, both under the 120 s handshake deadline.
+  The 90 s request timeout and 120 s deadline stand for the whole platform.
+- **Budget.** The earlier table assumed 18.6 s for phi4-mini and 33.4 s for
+  gemma4:e4b. With the measured medians phi4-mini is 17.5 s x 3,024 = 14.7 h
+  and gemma4:e4b 25.0 s x 3,024 = 21.0 h, so the Mac share is about 252 h
+  (10.5 days) instead of 260. The native study line (33 s per decision) is
+  unchanged and still an assumption. gemma4:e4b is still the slowest model
+  and the biggest uncertainty: each extra 10 s per decision adds 8.4 h.
