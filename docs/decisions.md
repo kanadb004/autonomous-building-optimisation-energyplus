@@ -279,3 +279,17 @@ metrics code, since that would need a matched-period baseline slice.
 - **Outcome.** Native mode works and is demonstrated, but structured mode
   stays the production configuration: 17% isn't reliable enough to run
   unattended at scale.
+
+## Release tags after the history rewrite
+
+The history rewrite left three release tags on the remote pointing at the
+pre-rewrite commits. They were moved to the equivalent commits on `main`:
+
+| tag | old commit | new commit |
+| --- | --- | --- |
+| `v0.2-closed-loop-rulebased` | `3d7032b` | `d1b4087` |
+| `v0.3-mcp` | `848b15f` | `64ab0bb` |
+| `v0.4-ai-loop` | `db3381b` | `911bc8c` |
+
+Each old and new commit has the same tree, so checking out a tag gives
+exactly the code it did before; only the history behind it changed.
