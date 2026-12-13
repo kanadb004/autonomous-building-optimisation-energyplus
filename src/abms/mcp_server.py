@@ -96,8 +96,9 @@ def build_server(
         }
 
     @mcp.tool()
-    def get_recent_history(hours: Annotated[int, Field(ge=1, le=24)] = 24) -> dict:
-        """Hourly history for the last `hours` sim-hours.
+    def get_recent_history(hours: Annotated[int, Field(ge=1, le=24)] = 24, raw: bool = False) -> dict:
+        """Hourly history for the last `hours` sim-hours, or with raw=true
+        the plant's own timestep rows for the same span.
 
         Per hour: mean zone temperature (C), mean outdoor temperature (C),
         HVAC electricity and gas (kWh), and whether the building was
@@ -105,6 +106,10 @@ def build_server(
         toward the comfort floor, before deciding.
         """
         rows = datastore.history()
+        if raw:
+            step = metrics.interval_minutes(rows) if rows else metrics.DEFAULT_INTERVAL_MINUTES
+            keep = rows[-max(int(hours * 60 / step), 1):]
+            return {"rows": [{k: v for k, v in r.items() if k not in ("run_id", "mode")} for r in keep]}
         buckets = defaultdict(list)
         for r in rows:
             buckets[r["timestamp"][:13]].append(r)  # "YYYY-MM-DDTHH"

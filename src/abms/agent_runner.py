@@ -34,6 +34,7 @@ from abms.controllers.llm_agent import (
 )
 from abms.controllers.rulebased import HoldLastController, RuleBasedController
 from abms.decision_parsing import DecisionParseError
+from abms.encodings import ENCODINGS
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_IDF = REPO_ROOT / "models" / "building.idf"
@@ -78,6 +79,7 @@ class ReadFailure(RuntimeError):
 STATE_KEYS = ("sim_datetime", "awaiting_decision", "zones", "occupied", "current_setpoints")
 GOALS_KEYS = ("goals", "guardrail_bounds_c")
 HISTORY_KEYS = ("hourly",)
+RAW_HISTORY_KEYS = ("rows",)
 
 
 def _mcp_tool_to_ollama(tool) -> dict:
@@ -332,6 +334,9 @@ async def run_agent_session(
         warmup_s=warmup_s,
         no_guardrail=no_guardrail,
         no_fallback=no_fallback,
+        encoding=getattr(llm_agent, "encoding", None),
+        precision=getattr(llm_agent, "precision", None),
+        num_ctx=getattr(llm_agent, "num_ctx", None),
     )
 
     decisions_made = 0
@@ -408,7 +413,13 @@ async def run_agent_session(
                 stats = new_stats()
                 try:
                     goals = await _read(session, "get_goals_and_constraints", GOALS_KEYS)
-                    history = await _read(session, "get_recent_history", HISTORY_KEYS, {"hours": history_hours})
+                    raw = getattr(llm_agent, "encoding", None) == "raw"
+                    history = await _read(
+                        session,
+                        "get_recent_history",
+                        RAW_HISTORY_KEYS if raw else HISTORY_KEYS,
+                        {"hours": history_hours, "raw": raw},
+                    )
                 except ReadFailure as e:
                     # No submit: the server's deadline fallback applies this decision.
                     _log(f"[agent_runner] ALERT: skipping decision at {state.get('sim_datetime')} -- {e}")
@@ -560,7 +571,9 @@ def build_llm_agent(overrides: dict | None = None) -> tuple[LLMAgent, int, str]:
 def llm_overrides(args) -> dict:
     """Command-line values that replace config for the LLM agent. The run seed
     is always passed on, so the Ollama sampling is repeatable."""
-    overrides = {"seed": args.seed}
+    overrides = {"seed": args.seed, "encoding": args.encoding, "precision": args.precision}
+    if args.num_ctx:
+        overrides["num_ctx"] = args.num_ctx
     if args.request_timeout_s:
         overrides["request_timeout_s"] = args.request_timeout_s
     if args.no_fallback:
@@ -591,6 +604,9 @@ def main(argv=None) -> int:
     parser.add_argument("--request-timeout-s", type=float, default=None, help="Overrides llm_agent.request_timeout_s.")
     parser.add_argument("--no-guardrail", action="store_true", help="Apply requests unclamped; log the rules that would fire.")
     parser.add_argument("--no-fallback", action="store_true", help="No repair retry and no substitute policy: hold the last setpoints.")
+    parser.add_argument("--encoding", choices=ENCODINGS, default="json_pretty", help="How the telemetry is written in the prompt.")
+    parser.add_argument("--precision", type=int, default=None, help="Round floats in the prompt to this many decimals.")
+    parser.add_argument("--num-ctx", type=int, default=None, help="Overrides llm_agent.num_ctx.")
     parser.add_argument("--no-warmup", action="store_true", help="Skip the throwaway model-load call before the run.")
     args = parser.parse_args(argv)
     if args.fake_llm and args.mode == "native":
@@ -599,7 +615,7 @@ def main(argv=None) -> int:
     cfg = config.load()
     decision_interval = args.decision_interval_minutes or cfg["decision_interval_minutes"]["llm"]
     if args.fake_llm:
-        llm_agent, history_hours, config_mode = FakeLLMAgent(), cfg["llm_agent"]["history_hours"], "structured"
+        llm_agent, history_hours, config_mode = FakeLLMAgent(args.encoding, args.precision), cfg["llm_agent"]["history_hours"], "structured"
     else:
         llm_agent, history_hours, config_mode = build_llm_agent(llm_overrides(args))
     mode = args.mode or config_mode

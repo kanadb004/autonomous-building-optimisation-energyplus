@@ -168,10 +168,17 @@ def test_length_cut_is_flagged_truncated_and_repaired():
     assert [c["done_reason"] for c in agent.last_stats["call_log"]] == ["length", "stop"]
 
 
+def cli_args(**kw):
+    import types
+
+    base = dict(seed=0, request_timeout_s=None, no_fallback=False, encoding="json_pretty", precision=None, num_ctx=None)
+    return types.SimpleNamespace(**{**base, **kw})
+
+
 def test_cli_seed_reaches_every_call():
     from abms.agent_runner import build_llm_agent, llm_overrides
 
-    args = type("A", (), {"seed": 5, "request_timeout_s": None, "no_fallback": False})()
+    args = cli_args(seed=5)
     agent, _, _ = build_llm_agent(llm_overrides(args))
     assert agent.seed == 5
     agent._client = StubClient([GOOD])
@@ -197,6 +204,20 @@ def test_no_repair_goes_straight_to_failure():
 def test_no_fallback_flag_sets_zero_retries():
     from abms.agent_runner import build_llm_agent, llm_overrides
 
-    args = type("A", (), {"seed": 0, "request_timeout_s": None, "no_fallback": True})()
+    args = cli_args(no_fallback=True)
     agent, _, _ = build_llm_agent(llm_overrides(args))
     assert agent.max_repair_retries == 0
+
+
+def test_encoding_options_reach_the_prompt():
+    agent = make_agent([GOOD], encoding="json_compact", precision=1)
+    agent.propose({"occupied": True, "t": 21.456}, {}, {})
+    prompt = agent._client.calls[0]["messages"][1]["content"]
+    assert '"t":21.5' in prompt
+
+
+def test_cli_encoding_and_num_ctx():
+    from abms.agent_runner import build_llm_agent, llm_overrides
+
+    agent, _, _ = build_llm_agent(llm_overrides(cli_args(encoding="toon", precision=1, num_ctx=16384)))
+    assert (agent.encoding, agent.precision, agent.num_ctx) == ("toon", 1, 16384)
