@@ -84,3 +84,43 @@ def test_fake_agent_returns_rulebased_decision():
     assert (decision.heating_c, decision.cooling_c) == (21.0, 24.0)
     assert fake.last_stats["llm_calls"] == 1
     assert fake.last_stats["usage"]["prompt_eval_count"] > 0
+
+
+def test_think_blocks_stripped_before_parsing_and_counted():
+    reply = f"<think>let me reason about it</think>\n{GOOD}"
+    agent = make_agent([reply])
+    decision = agent.propose(STATE, {}, {})
+    assert decision.heating_c == 21.0
+    assert agent.last_stats["think_chars"] == len(reply) - len(GOOD)
+    assert agent.last_stats["repair_used"] is False
+
+
+def test_unclosed_think_block_is_removed():
+    from abms.controllers.llm_agent import strip_think
+
+    assert strip_think("<think>never ends")[0] == ""
+    assert strip_think(GOOD) == (GOOD, 0)
+
+
+def test_call_log_has_latency_and_durations():
+    agent = make_agent([GOOD])
+    agent.propose(STATE, {}, {})
+    (c,) = agent.last_stats["call_log"]
+    assert set(c) == {"latency_s", "prompt_eval_count", "prompt_eval_duration", "eval_duration"}
+    assert c["prompt_eval_count"] == 100 and c["latency_s"] >= 0
+
+
+def test_warmup_is_one_throwaway_call_with_keep_alive_forever():
+    agent = make_agent([GOOD])
+    assert agent.warmup() >= 0
+    (call,) = agent._client.calls
+    assert call["keep_alive"] == -1
+    assert call["options"]["num_ctx"] == agent.num_ctx and call["options"]["num_predict"] == 8
+    assert agent.last_stats["llm_calls"] == 0  # not counted as a decision call
+
+
+def test_warmup_failure_is_not_fatal():
+    agent = make_agent([])
+    agent._client.chat = lambda **kw: (_ for _ in ()).throw(ConnectionError("down"))
+    assert agent.warmup() >= 0
+    assert FakeLLMAgent().warmup() == 0.0

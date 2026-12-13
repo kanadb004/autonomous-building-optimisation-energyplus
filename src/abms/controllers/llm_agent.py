@@ -9,6 +9,8 @@ never as accumulated chat turns.
 """
 
 import json
+import re
+import time
 from pathlib import Path
 
 import httpx
@@ -24,6 +26,16 @@ SYSTEM_PROMPT_PATH = REPO_ROOT / "prompts" / "controller_system.md"
 USAGE_KEYS = ("prompt_eval_count", "eval_count", "total_duration", "load_duration")
 # A prompt this close to num_ctx may have been truncated by Ollama.
 CTX_MARGIN = 16
+
+
+_THINK_BLOCK = re.compile(r"<think>.*?(?:</think>|$)", re.S | re.I)
+
+
+def strip_think(text: str) -> tuple:
+    """Remove <think>...</think> blocks (an unclosed one runs to the end).
+    Returns (clean_text, characters_removed)."""
+    clean = _THINK_BLOCK.sub("", text or "").strip()
+    return clean, len(text or "") - len(clean)
 
 
 class OllamaUnavailableError(RuntimeError):
@@ -43,7 +55,9 @@ def new_stats() -> dict:
         "parse_error": None,
         "usage": dict.fromkeys(USAGE_KEYS, 0),
         "ctx_overflow": False,
+        "think_chars": 0,
         "calls": [],
+        "call_log": [],
     }
 
 
@@ -57,10 +71,19 @@ def _plain(obj):
     return json.loads(json.dumps(obj, default=lambda o: o.model_dump() if hasattr(o, "model_dump") else str(o)))
 
 
-def record_call(stats: dict, messages: list, reply, response, num_ctx: int) -> dict:
-    """Add one completion to stats and return its usage."""
+def record_call(stats: dict, messages: list, reply, response, num_ctx: int, latency_s: float = 0.0) -> dict:
+    """Add one completion to stats and return its usage. latency_s is the
+    wall time of the one Ollama request; durations are ns, as Ollama reports."""
     usage = usage_of(response)
     stats["llm_calls"] += 1
+    stats["call_log"].append(
+        {
+            "latency_s": round(latency_s, 3),
+            "prompt_eval_count": usage["prompt_eval_count"],
+            "prompt_eval_duration": response.get("prompt_eval_duration") or 0,
+            "eval_duration": response.get("eval_duration") or 0,
+        }
+    )
     for k, v in usage.items():
         stats["usage"][k] += v
     if usage["prompt_eval_count"] >= num_ctx - CTX_MARGIN:
@@ -77,6 +100,8 @@ def merge_stats(into: dict, other: dict) -> None:
         into["usage"][k] += v
     into["ctx_overflow"] = into["ctx_overflow"] or other["ctx_overflow"]
     into["calls"].extend(other["calls"])
+    into["call_log"].extend(other["call_log"])
+    into["think_chars"] += other["think_chars"]
     into["repair_used"] = into["repair_used"] or other["repair_used"]
     into["parse_error"] = into["parse_error"] or other["parse_error"]
 
@@ -142,7 +167,7 @@ class LLMAgent:
         model: str,
         host: str,
         temperature: float = 0.2,
-        keep_alive: str = "10m",
+        keep_alive: str | int = -1,
         request_timeout_s: float = 30.0,
         max_repair_retries: int = 1,
         seed: int | None = None,
@@ -214,7 +239,29 @@ class LLMAgent:
                 messages.append({"role": "user", "content": REPAIR_PROMPT_TEMPLATE.format(error=e)})
         raise last_error
 
+    def warmup(self) -> float:
+        """One throwaway completion so the model is loaded (and kept loaded)
+        before the first decision. Returns its wall time; a failure is not
+        fatal, the decisions fall back as usual."""
+        started = time.monotonic()
+        try:
+            self._client.chat(
+                model=self.model,
+                messages=[
+                    {"role": "system", "content": self._system_prompt},
+                    {"role": "user", "content": "Reply with an empty JSON object."},
+                ],
+                format="json",
+                keep_alive=self.keep_alive,
+                options={**self.options, "num_predict": 8},
+                **self.chat_kwargs,
+            )
+        except Exception as e:
+            print(f"[llm_agent] warm-up call failed: {e}", flush=True)
+        return round(time.monotonic() - started, 3)
+
     def _complete(self, messages: list, stats: dict | None = None) -> str:
+        started = time.monotonic()
         try:
             response = self._client.chat(
                 model=self.model,
@@ -234,9 +281,13 @@ class LLMAgent:
             # separately. A slow Ollama should fail like a refused one
             # rather than kill the run.
             raise OllamaUnavailableError(f"Ollama request failed: {e}") from e
-        content = response["message"]["content"]
+        raw = response["message"]["content"]
+        content, think_chars = strip_think(raw)
         if stats is not None:
-            self.last_usage = record_call(stats, messages, content, response, self.num_ctx)
+            stats["think_chars"] += think_chars
+            self.last_usage = record_call(
+                stats, messages, raw, response, self.num_ctx, time.monotonic() - started
+            )
         return content
 
 
@@ -248,6 +299,9 @@ class FakeLLMAgent:
     temperature = 0.0
     num_ctx = 8192
     system_prompt = ""
+
+    def warmup(self) -> float:
+        return 0.0
 
     def __init__(self):
         self.last_stats = new_stats()

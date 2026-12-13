@@ -7,7 +7,7 @@ import csv
 import json
 import math
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from abms.carbon import gas_kwh_to_kg_co2, kwh_to_kg_co2
@@ -144,8 +144,8 @@ def pct_intervals_above_threshold(rows: list, threshold_kw: float, interval_min:
     return 100.0 * above / len(rows)
 
 
-def summarize_run(run_dir, peak_demand_kw_threshold: float | None = None) -> dict:
-    rows = load_telemetry(Path(run_dir) / "telemetry.csv")
+def summarize_run(run_dir, peak_demand_kw_threshold: float | None = None, window: tuple = (None, None)) -> dict:
+    rows = rows_in_window(load_telemetry(Path(run_dir) / "telemetry.csv"), window)
     im = interval_minutes(rows) if rows else DEFAULT_INTERVAL_MINUTES
     peak_kw, peak_at = peak_demand_kw(rows, im)
     summary = {
@@ -338,6 +338,36 @@ def is_autonomous(entry: dict | None, event: dict | None, shadow: bool = False) 
     return not rules
 
 
+OUTCOMES = ("autonomous", "repaired", "guardrail_modified", "fallback")
+
+
+def decision_outcome(entry: dict | None, event: dict | None, shadow: bool = False) -> str:
+    """The one outcome of a decision, first match wins: fallback (something
+    other than the model's own proposal was submitted, or it was lost),
+    guardrail_modified, repaired (a retry or a native-to-structured switch was
+    needed) or autonomous. "autonomous" is exactly is_autonomous."""
+    if (
+        entry is None
+        or event is None
+        or entry.get("decision_source") not in (None, "client")
+        or event.get("source") not in LLM_SOURCES
+        or event.get("schema_rejected")
+        or event.get("late")
+        or event.get("write_accepted") is not True
+    ):
+        return "fallback"
+    if entry.get("shadow_rule_ids") if shadow else entry.get("rule_ids"):
+        return "guardrail_modified"
+    if (
+        event.get("repair_used")
+        or event.get("parse_error")
+        or event.get("native_error_kind")
+        or event.get("source") == "structured-after-native-failure"
+    ):
+        return "repaired"
+    return "autonomous"
+
+
 _SUBJECT = r"(?:building|zones?|spaces?|rooms?)"
 _UNOCCUPIED_CLAIM = re.compile(
     rf"\bno (?:zones?|spaces?|one|occupants?)\b[^.]*?\boccupied\b|\bnobody\b|\bno occupants\b"
@@ -393,6 +423,61 @@ def classify_failures(entry: dict, event: dict | None, state_occupied: bool) -> 
     return found
 
 
+RUN_CONFIG = "run_config.json"
+
+
+def write_run_config(run_dir, **fields) -> None:
+    """Record how a run was set up, merged into any existing run_config.json."""
+    path = Path(run_dir) / RUN_CONFIG
+    current = json.loads(path.read_text()) if path.exists() else {}
+    current.update(fields)
+    Path(run_dir).mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(current, indent=2) + "\n")
+
+
+def read_run_config(run_dir) -> dict:
+    path = Path(run_dir) / RUN_CONFIG
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def resolve_window(run_dir, window_start=None, window_days=None) -> tuple:
+    """(start, end) datetimes of the metric window, or (None, None) when the
+    length is unknown. The start defaults to midnight of the first logged
+    decision, the length to period_days in run_config.json."""
+    run_dir = Path(run_dir)
+    if window_days is None:
+        window_days = read_run_config(run_dir).get("period_days")
+    if window_days is None:
+        return None, None
+    if window_start is None:
+        first = next(iter(_read_jsonl(run_dir / "decisions.jsonl")), None)
+        stamp = first["timestamp"] if first else None
+        if stamp is None:
+            rows = load_telemetry(run_dir / "telemetry.csv")
+            stamp = rows[0]["timestamp"] if rows else None
+        if stamp is None:
+            return None, None
+        window_start = datetime.fromisoformat(stamp).replace(hour=0, minute=0, second=0, microsecond=0)
+    elif isinstance(window_start, str):
+        window_start = datetime.fromisoformat(window_start)
+    return window_start, window_start + timedelta(days=window_days)
+
+
+def rows_in_window(rows: list, window: tuple) -> list:
+    """Telemetry rows are stamped at the end of their interval, so the window
+    is (start, end]."""
+    start, end = window
+    if start is None:
+        return rows
+    return [r for r in rows if start < datetime.fromisoformat(r["timestamp"]) <= end]
+
+
+def _in_window(stamp: str, window: tuple) -> bool:
+    """Decisions and events are stamped when taken: [start, end)."""
+    start, end = window
+    return start is None or start <= datetime.fromisoformat(stamp) < end
+
+
 def _read_jsonl(path: Path) -> list:
     if not path.exists():
         return []
@@ -403,16 +488,21 @@ def _pct(n: int, d: int) -> float:
     return 100.0 * n / d if d else 0.0
 
 
-def decision_metrics(run_dir, interval_min: float) -> dict:
+def decision_metrics(run_dir, interval_min: float, window_start=None, window_days=None) -> dict:
     """Decision-level metrics from decisions.jsonl and agent_events.jsonl.
 
     Decisions are the rows of decisions.jsonl; each is joined to its event on
-    timestamp == sim_datetime. Token and latency figures cover decisions that
-    made at least one LLM call (fallbacks without a call have zero usage).
+    timestamp == sim_datetime. Only decisions inside the metric window count
+    (see resolve_window); without a known window length all of them do. Token
+    and latency figures cover decisions that made at least one LLM call
+    (fallbacks without a call have zero usage). The outcome_*_pct shares and
+    invalid_output_rate_pct are over all decisions; intervention_rate_pct is
+    over the LLM-sourced ones only.
     """
     run_dir = Path(run_dir)
-    entries = _read_jsonl(run_dir / "decisions.jsonl")
-    events = _read_jsonl(run_dir / "agent_events.jsonl")
+    window = resolve_window(run_dir, window_start, window_days)
+    entries = [d for d in _read_jsonl(run_dir / "decisions.jsonl") if _in_window(d["timestamp"], window)]
+    events = [e for e in _read_jsonl(run_dir / "agent_events.jsonl") if _in_window(e["sim_datetime"], window)]
     by_time = {e["sim_datetime"]: e for e in events}
     pairs = [(d, by_time.get(d["timestamp"])) for d in entries]
     n = len(entries)
@@ -426,6 +516,7 @@ def decision_metrics(run_dir, interval_min: float) -> dict:
         for rule in set(d["rule_ids"]):
             rule_counts[rule] = rule_counts.get(rule, 0) + 1
 
+    outcomes = [decision_outcome(d, e) for d, e in pairs]
     called = [e for e in events if e.get("llm_calls", 0) > 0]
     invalid = [e for e in called if e.get("parse_error") or e.get("native_error_kind")]
     kinds = {}
@@ -439,6 +530,8 @@ def decision_metrics(run_dir, interval_min: float) -> dict:
     switched = sum(1 for e in events if e.get("source") == "structured-after-native-failure")
 
     warm = [e["latency_s"] for e in events[1:] if e.get("llm_calls", 0) > 0]
+    calls = [c for e in events for c in e.get("calls") or []]
+    warm_calls = calls[1:]
     prompt_tokens = [e["usage"]["prompt_eval_count"] for e in called]
     out_tokens = [e["usage"]["eval_count"] for e in called]
 
@@ -460,7 +553,8 @@ def decision_metrics(run_dir, interval_min: float) -> dict:
         "intervention_rate_pct": _pct(len(intervened), len(sourced)),
         "rule_counts": rule_counts,
         "llm_call_decisions": len(called),
-        "invalid_output_rate_pct": _pct(len(invalid), len(called)),
+        "invalid_output_rate_pct": _pct(len(invalid), n),
+        **{f"outcome_{k}_pct": _pct(outcomes.count(k), n) for k in OUTCOMES},
         "native_error_kinds": kinds,
         "schema_rejected_decisions": sum(1 for e in events if e.get("schema_rejected")),
         "autonomy_rate_pct": _pct(sum(1 for d, e in pairs if is_autonomous(d, e)), n),
@@ -471,6 +565,13 @@ def decision_metrics(run_dir, interval_min: float) -> dict:
         "latency_p50_s": percentile(warm, 50),
         "latency_p95_s": percentile(warm, 95),
         "latency_p99_s": percentile(warm, 99),
+        "call_latency_cold_s": calls[0]["latency_s"] if calls else float("nan"),
+        "call_latency_p50_s": percentile([c["latency_s"] for c in warm_calls], 50),
+        "call_latency_p95_s": percentile([c["latency_s"] for c in warm_calls], 95),
+        "call_prompt_eval_p50_s": percentile([c["prompt_eval_duration"] / 1e9 for c in warm_calls], 50),
+        "call_eval_p50_s": percentile([c["eval_duration"] / 1e9 for c in warm_calls], 50),
+        "calls_per_decision_mean": len(calls) / len(called) if called else float("nan"),
+        "think_chars_total": sum(e.get("think_chars", 0) for e in events),
         "prompt_tokens_mean": sum(prompt_tokens) / len(prompt_tokens) if prompt_tokens else float("nan"),
         "completion_tokens_mean": sum(out_tokens) / len(out_tokens) if out_tokens else float("nan"),
         "ctx_overflow_decisions": sum(1 for e in events if e.get("ctx_overflow")),
@@ -484,12 +585,31 @@ def decision_metrics(run_dir, interval_min: float) -> dict:
     return out
 
 
-def paper_summary(run_dir, bands: dict, peak_threshold_kw: float | None, warmup_hours: float = 2.0) -> dict:
+def paper_summary(
+    run_dir,
+    bands: dict,
+    peak_threshold_kw: float | None,
+    warmup_hours: float = 2.0,
+    window_start=None,
+    window_days=None,
+) -> dict:
     """summarize_run plus the seasonal comfort metrics, warm-up-aware peak
-    metrics and (when the run has an event log) the decision metrics."""
+    metrics and (when the run has an event log) the decision metrics, all over
+    one fixed window of window_days from window_start (defaults: midnight of
+    the first decision, period_days from run_config.json)."""
     run_dir = Path(run_dir)
-    rows = load_telemetry(run_dir / "telemetry.csv")
-    summary = summarize_run(run_dir)
+    window = resolve_window(run_dir, window_start, window_days)
+    rows = rows_in_window(load_telemetry(run_dir / "telemetry.csv"), window)
+    decisions = [d for d in _read_jsonl(run_dir / "decisions.jsonl") if _in_window(d["timestamp"], window)]
+    summary = summarize_run(run_dir, window=window)
+    summary.update(
+        window_start=window[0].isoformat() if window[0] else None,
+        window_end=window[1].isoformat() if window[1] else None,
+        n_decisions=len(decisions),
+        first_timestep=rows[0]["timestamp"] if rows else None,
+        last_timestep=rows[-1]["timestamp"] if rows else None,
+        warmup_s=read_run_config(run_dir).get("warmup_s"),
+    )
     im = interval_minutes(rows) if rows else DEFAULT_INTERVAL_MINUTES
     summary.update(
         comfort_kelvin_hours=comfort_kelvin_hours(rows, bands, im),
@@ -498,6 +618,7 @@ def paper_summary(run_dir, bands: dict, peak_threshold_kw: float | None, warmup_
         **peak_metrics(rows, im, peak_threshold_kw, warmup_hours),
     )
     if (run_dir / "agent_events.jsonl").exists():
-        decision_interval = next((d["decision_interval_min"] for d in _read_jsonl(run_dir / "decisions.jsonl")), im)
-        summary["decisions"] = decision_metrics(run_dir, decision_interval)
+        decision_interval = next((d["decision_interval_min"] for d in decisions), im)
+        days = (window[1] - window[0]).total_seconds() / 86400.0 if window[0] else None
+        summary["decisions"] = decision_metrics(run_dir, decision_interval, window[0], days)
     return summary

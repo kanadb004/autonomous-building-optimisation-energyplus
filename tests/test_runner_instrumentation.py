@@ -116,3 +116,13 @@ def test_handshake_source_client_and_deadline():
     t.join()
     assert got == [(21.0, 24.0)]
     assert hs.last_source == "client" and hs.last_reasoning == "r"
+
+
+def test_native_logs_latency_and_think_chars():
+    ok = result({"accepted": True, "applied": {"heating_c": 21, "cooling_c": 24}})
+    think = "<think>plan</think>"
+    msgs = [{"content": think, "tool_calls": [call("set_zone_setpoints", heating_c=21, cooling_c=24)]}]
+    _, stats = run_native(StubSession([ok]), StubOllama(msgs))
+    assert stats["think_chars"] == len(think)
+    (c,) = stats["call_log"]
+    assert c["latency_s"] >= 0 and c["prompt_eval_count"] == 10

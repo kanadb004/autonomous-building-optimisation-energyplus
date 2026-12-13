@@ -469,12 +469,19 @@ the pieces below).
 - Decision metrics join `decisions.jsonl` rows to `agent_events.jsonl` on
   `timestamp == sim_datetime`; the decision count is the number of rows in
   `decisions.jsonl`. Unjoined rows on either side are reported, never dropped.
-- Intervention rate is over LLM-sourced decisions (`llm`, `llm-native`,
-  `structured-after-native-failure`). Invalid-output rate, latency and token
-  means are over decisions that made at least one LLM call; fallbacks with no
-  call carry `llm_calls` 0 and zero usage (not missing keys), so they do not
-  dilute the means. Latency percentiles exclude the first decision, which is
-  reported as cold start.
+- Every decision gets exactly one outcome, first match wins: `fallback`
+  (anything other than the model's own proposal was submitted, or the write
+  was rejected or late), `guardrail_modified`, `repaired` (a retry, or a
+  native-to-structured switch) or `autonomous`. The four shares are over all
+  decisions in the window and sum to 100; `invalid_output_rate_pct` is over
+  all decisions too. The intervention rate is the conditional one: over
+  LLM-sourced decisions (`llm`, `llm-native`,
+  `structured-after-native-failure`) only, so it answers "how often did the
+  guardrail change what the model asked for" and is not comparable with the
+  shares. Token means are over decisions that made at least one LLM call;
+  fallbacks with no call carry `llm_calls` 0 and zero usage (not missing
+  keys), so they do not dilute the means. Per-decision latency percentiles
+  exclude the first decision, which is reported as cold start.
 - Autonomy needs: source `llm` or `llm-native`, no repair, no parse or native
   error, no schema rejection, accepted and on-time write, no guardrail rule
   (`shadow_rule_ids` for the shadow variant), and `decision_source` not

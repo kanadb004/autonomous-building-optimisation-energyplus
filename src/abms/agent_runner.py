@@ -22,7 +22,7 @@ from pathlib import Path
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from abms import config
+from abms import config, metrics
 from abms.controllers.llm_agent import (
     FakeLLMAgent,
     LLMAgent,
@@ -30,6 +30,7 @@ from abms.controllers.llm_agent import (
     merge_stats,
     new_stats,
     record_call,
+    strip_think,
 )
 from abms.controllers.rulebased import RuleBasedController
 from abms.decision_parsing import DecisionParseError
@@ -135,6 +136,7 @@ async def run_native_decision(
     ]
 
     for _ in range(max_rounds):
+        call_started = time.monotonic()
         try:
             response = ollama_client.chat(
                 model=model,
@@ -147,7 +149,8 @@ async def run_native_decision(
             raise NativeToolCallError("chat_error", f"native chat call failed: {e}") from e
 
         message = response["message"]
-        record_call(stats, messages, message, response, options["num_ctx"])
+        record_call(stats, messages, message, response, options["num_ctx"], time.monotonic() - call_started)
+        stats["think_chars"] += strip_think(message.get("content") or "")[1]
         tool_calls = message.get("tool_calls") or []
         if not tool_calls:
             raise NativeToolCallError("no_tool_call", "model returned no tool call")
@@ -249,6 +252,8 @@ async def run_agent_session(
     climate: str = "mixed",
     season: str = "winter",
     seed: int = 0,
+    period_days: float | None = None,
+    warmup: bool = True,
 ) -> dict:
     """Run one AI-controlled simulation to completion.
 
@@ -294,6 +299,22 @@ async def run_agent_session(
     events_path.unlink(missing_ok=True)
     prompts_path.unlink(missing_ok=True)
 
+    # The model is loaded before the server starts, so the first decision does
+    # not pay for it and no handshake deadline runs meanwhile.
+    warmup_s = llm_agent.warmup() if warmup else None
+    metrics.write_run_config(
+        out_dir,
+        period_days=period_days,
+        decision_interval_min=decision_interval_minutes,
+        model=llm_agent.model,
+        mode=mode,
+        plant=plant,
+        climate=climate,
+        season=season,
+        seed=seed,
+        warmup_s=warmup_s,
+    )
+
     decisions_made = 0
     llm_decisions = 0
     fallback_decisions = 0
@@ -312,6 +333,8 @@ async def run_agent_session(
             "source": source,
             "latency_s": round(time.monotonic() - started, 3),
             "llm_calls": stats["llm_calls"],
+            "calls": stats["call_log"],
+            "think_chars": stats["think_chars"],
             "repair_used": stats["repair_used"],
             "parse_error": stats["parse_error"],
             "native_error_kind": None,
@@ -488,6 +511,7 @@ async def run_agent_session(
         "native_decisions": native_decisions,
         "native_fallback_decisions": native_fallback_decisions,
         "skipped_decisions": skipped_decisions,
+        "warmup_s": warmup_s,
     }
 
 
@@ -529,6 +553,7 @@ def main(argv=None) -> int:
     parser.add_argument("--season", choices=["winter", "summer"], default="winter")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--fake-llm", action="store_true", help="Answer with the rule-based decision; no Ollama.")
+    parser.add_argument("--no-warmup", action="store_true", help="Skip the throwaway model-load call before the run.")
     args = parser.parse_args(argv)
     if args.fake_llm and args.mode == "native":
         parser.error("--fake-llm only supports structured mode")
@@ -560,6 +585,8 @@ def main(argv=None) -> int:
             climate=args.climate,
             season=args.season,
             seed=args.seed,
+            period_days=args.period_days,
+            warmup=not args.no_warmup,
         )
     )
     print(json.dumps(report, indent=2))

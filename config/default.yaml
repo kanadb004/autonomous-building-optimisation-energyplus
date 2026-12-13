@@ -50,7 +50,7 @@ llm_agent:
   # A full prompt takes about 17-26s on this machine. The margin is
   # generous so a slow decision falls back cleanly instead of hanging.
   request_timeout_s: 45
-  keep_alive: "10m"
+  keep_alive: -1
   max_repair_retries: 1
   # Sent with every call. Ollama's default of 4096 silently truncates long
   # prompts, which makes token counts unreliable.
