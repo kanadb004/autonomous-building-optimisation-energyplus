@@ -126,6 +126,16 @@ def test_warmup_failure_is_not_fatal():
     assert FakeLLMAgent().warmup() == 0.0
 
 
+def test_structured_calls_send_the_reply_schema_as_format():
+    from abms.controllers.llm_agent import REPLY_SCHEMA
+
+    agent = make_agent([GOOD, GOOD])
+    agent.propose(STATE, {}, {})
+    agent.warmup()
+    assert [c["format"] for c in agent._client.calls] == [REPLY_SCHEMA, REPLY_SCHEMA]
+    assert set(REPLY_SCHEMA["required"]) == {"reasoning", "heating_c", "cooling_c"}
+
+
 def test_sampling_overrides_and_cap_reach_ollama():
     agent = make_agent([GOOD], sampling={"temperature": 0.7, "top_p": 0.8, "top_k": 20}, seed=3)
     agent.propose(STATE, {}, {})

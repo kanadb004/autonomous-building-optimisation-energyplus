@@ -46,7 +46,9 @@ STALL_TIMEOUT_S = 120.0
 # Cap on tool-calling rounds per decision, so a model that never calls
 # set_zone_setpoints can't hang the loop.
 NATIVE_MAX_ROUNDS = 6
-# Native decisions take 2-4 completions, which can outlast the usual 60s
+# Structured handshake deadline for the Mac platform; see llm_agent.request_timeout_s.
+STRUCTURED_TIMEOUT_S = 120.0
+# Native decisions take 2-4 completions, which can outlast the usual
 # handshake timeout, so native sessions start the server with a bigger one.
 NATIVE_TIMEOUT_S = 180.0
 
@@ -558,6 +560,7 @@ def main(argv=None) -> int:
     parser.add_argument("--season", choices=["winter", "summer"], default="winter")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--fake-llm", action="store_true", help="Answer with the rule-based decision; no Ollama.")
+    parser.add_argument("--request-timeout-s", type=float, default=None, help="Overrides llm_agent.request_timeout_s.")
     parser.add_argument("--no-warmup", action="store_true", help="Skip the throwaway model-load call before the run.")
     args = parser.parse_args(argv)
     if args.fake_llm and args.mode == "native":
@@ -568,10 +571,11 @@ def main(argv=None) -> int:
     if args.fake_llm:
         llm_agent, history_hours, config_mode = FakeLLMAgent(), cfg["llm_agent"]["history_hours"], "structured"
     else:
-        llm_agent, history_hours, config_mode = build_llm_agent()
+        overrides = {"request_timeout_s": args.request_timeout_s} if args.request_timeout_s else None
+        llm_agent, history_hours, config_mode = build_llm_agent(overrides)
     mode = args.mode or config_mode
-    # Native mode needs the longer timeout; structured keeps the 60s default.
-    timeout_s = args.timeout_s if args.timeout_s is not None else (NATIVE_TIMEOUT_S if mode == "native" else 60.0)
+    # Native mode needs the longer timeout; structured keeps its own default.
+    timeout_s = args.timeout_s if args.timeout_s is not None else (NATIVE_TIMEOUT_S if mode == "native" else STRUCTURED_TIMEOUT_S)
     max_decisions = expected_decision_count(args.period_days, decision_interval) + 2  # small buffer
 
     report = asyncio.run(

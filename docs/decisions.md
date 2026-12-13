@@ -516,3 +516,92 @@ Live checks (2026-12-14, Mac, Ollama):
   each (the model went straight to `set_zone_setpoints` without calling a
   read tool), 1 fell back to structured because the first chat call timed out
   on a cold model load.
+
+## Run protocol: window, latency, warm-up, thinking, schema
+
+Decided after the first real run (2026-12-14). Measured on the Mac, Ollama
+0.40.22, Sinergym mixed winter, 1 day, seed 0, structured mode.
+
+- **Fixed metric window.** Metrics cover `[window_start, window_start + N days)`
+  in every arm: 24 decisions per day, whatever the runner did past the end
+  (it stops two decisions late). The cut is made in the metrics layer, not in
+  the runner. The start defaults to midnight of the first decision and the
+  length to `period_days` in `run_config.json`, which both the runner and the
+  rule-based path write. Telemetry rows are stamped at the end of their
+  interval, so they are cut on `(start, end]`; decisions and events on
+  `[start, end)`. A rule-based run and a `--fake-llm` run report the same first
+  and last timestep and 24 decisions (energyplus test).
+- **Latency.** Each event lists its Ollama calls (`latency_s`, prompt and
+  eval counts, `prompt_eval_duration`, `eval_duration` in ns, `done_reason`).
+  Per-call cold and warm p50/p95 are reported next to the per-decision
+  figures; cold is quoted per call only. qwen2.5:3b, warm: 13.4 s prompt
+  evaluation plus 5.2 s generation for about 2,950 prompt tokens, so the prompt
+  dominates. The earlier "cold 14.4 s faster than warm 20.6 s" came from the
+  26-decision window and per-decision figures; with the window and a loaded
+  model the first call is 16.0 s against a 18.6 s warm median.
+- **Warm-up.** `keep_alive` is -1 and the runner makes one throwaway
+  completion (same `num_ctx`, `num_predict` 8) before it starts the
+  simulation server, so the first decision does not pay for the load and no
+  handshake deadline runs meanwhile. `warmup_s` is in the run config and the
+  summary (10.7 s for qwen2.5:3b, 11.7 s for qwen3:4b). `--no-warmup` skips it.
+- **Thinking off.** `think: false` per model in both modes. Any
+  `<think>...</think>` block is stripped before parsing and its length logged
+  as `think_chars` (0 in every run so far). Native mode has no JSON format and
+  may still reason in `content`; that is a caveat for the native study.
+- **Native read-tool skipping** is reported as a finding (read-tool calls per
+  decision), not removed by a prompt change.
+- **Generation cap.** Every call has `num_predict` 400, about twice the
+  longest normal reply, and `done_reason == "length"` sets a `truncated` flag
+  on the event. A truncated decision counts as malformed and as `repaired` in
+  the outcome shares, and is never autonomous.
+- **Reply schema as `format` (structured mode).** Plain `format: "json"` let
+  qwen3:4b echo the input payload: on the full prompt, with thinking off, it
+  produced 1,536 tokens (222 s) instead of a decision, and 6 of 6 replayed
+  prompts hit the 400-token cap with the vendor sampling (temperature 0.7,
+  top_p 0.8, top_k 20) as well, so sampling was not the cause. A short prompt
+  did not show it. Passing the reply's JSON schema (`reasoning`, `heating_c`,
+  `cooling_c`, all required) as `format` fixed it: 20 of 20 replayed prompts
+  parsed as real decisions, none truncated, none echoed; qwen3:8b, 5 of 5.
+  qwen3:8b was not replayed without the schema, so whether the echo affects the
+  whole family is not measured. Consequence: syntax errors are now mostly
+  prevented in structured mode, so structured-mode failures are bad values
+  (range, rate, occupancy), and malformed-output evidence comes from native
+  mode and from injected faults. The qwen3 tags keep the vendor sampling.
+  Every other model uses temperature 0.2.
+- **Measured runs (schema on, 24 decisions each, no fallbacks, no
+  truncation, 0 late):**
+
+  | Model | Autonomous | Guardrail-modified | Call p50 / p95 (s) | Cold call (s) | Completion tokens |
+  |---|---|---|---|---|---|
+  | qwen2.5:3b-instruct | 79.2% | 20.8% | 18.6 / 20.5 | 16.0 | 60 |
+  | qwen3:4b | 87.5% | 12.5% | 33.4 / 44.2 | 28.8 | 112 |
+
+  Both are single seeds and one day; they replace, not extend, the earlier
+  figures, which came from runs without the schema.
+- **Mac deadline.** One request timeout and one handshake deadline for every
+  model on this platform, at least twice the slowest fault-free per-call p95
+  (44.2 s, qwen3:4b): the Ollama request timeout is 90 s and the structured
+  handshake deadline 120 s, so the runner's own fallback fires before the
+  server's. gemma4:e4b and phi4-mini are not measured yet; their runs must
+  re-check this. A fault-free cell with more than 1% late decisions is
+  flagged. The previous 45 s request timeout would have cut off qwen3:4b
+  decisions (p99 51.9 s).
+- **Mac budget projection** (per-call p50 times decisions, plus 14 h of
+  injected waits and 1.5 min of plant overhead for about 274 runs):
+
+  | Part | Decisions | s each | Hours |
+  |---|---|---|---|
+  | qwen3:4b, benchmark + guardrail ablation + encoding + faults | 18,144 | 33.4 (measured) | 168 |
+  | qwen2.5:3b benchmark | 3,024 | 18.6 (measured) | 16 |
+  | phi4-mini benchmark | 3,024 | 18.6 (assumed) | 16 |
+  | gemma4:e4b benchmark | 3,024 | 33.4 (assumed, probably low) | 28 |
+  | native study, 4 Mac models | 1,152 | 33 (one completion each) | 11 |
+  | injected waits, plant overhead | | | 21 |
+  | **Total** | | | **about 260 (10.8 days)** |
+
+  The earlier planning figure was about 200 h at 20 s per decision; qwen3:4b
+  is slower than that and accounts for two thirds of the total. From the Dec 29
+  freeze to the Jan 12 target there are 336 h, so the Mac share fits with
+  about three days to spare if it runs continuously. The largest uncertainty
+  is gemma4:e4b: each extra 10 s per decision adds 8.4 h. No prompt shortening
+  or cuts are applied.

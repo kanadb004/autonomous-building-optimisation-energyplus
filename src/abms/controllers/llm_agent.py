@@ -27,6 +27,18 @@ SYSTEM_PROMPT_PATH = REPO_ROOT / "prompts" / "controller_system.md"
 # normal reply, so a model that runs away costs seconds, not minutes.
 NUM_PREDICT = 400
 
+# Sent as Ollama's `format` in structured mode, so decoding is constrained to
+# the reply's keys (plain "json" let some models echo the input payload).
+REPLY_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "reasoning": {"type": "string"},
+        "heating_c": {"type": "number"},
+        "cooling_c": {"type": "number"},
+    },
+    "required": ["reasoning", "heating_c", "cooling_c"],
+}
+
 USAGE_KEYS = ("prompt_eval_count", "eval_count", "total_duration", "load_duration")
 # A prompt this close to num_ctx may have been truncated by Ollama.
 CTX_MARGIN = 16
@@ -265,7 +277,7 @@ class LLMAgent:
                     {"role": "system", "content": self._system_prompt},
                     {"role": "user", "content": "Reply with an empty JSON object."},
                 ],
-                format="json",
+                format=REPLY_SCHEMA,
                 keep_alive=self.keep_alive,
                 options={**self.options, "num_predict": 8},
                 **self.chat_kwargs,
@@ -280,7 +292,7 @@ class LLMAgent:
             response = self._client.chat(
                 model=self.model,
                 messages=messages,
-                format="json",
+                format=REPLY_SCHEMA,
                 keep_alive=self.keep_alive,
                 options=self.options,
                 **self.chat_kwargs,

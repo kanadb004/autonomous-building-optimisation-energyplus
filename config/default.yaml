@@ -47,9 +47,11 @@ llm_agent:
   model: qwen2.5:3b-instruct
   host: http://localhost:11434
   temperature: 0.2
-  # A full prompt takes about 17-26s on this machine. The margin is
-  # generous so a slow decision falls back cleanly instead of hanging.
-  request_timeout_s: 45
+  # Mac platform value, the same for every model: twice the slowest
+  # fault-free per-call p95 measured so far (qwen3:4b, 44.2 s) rounded up.
+  # The structured handshake deadline (agent_runner STRUCTURED_TIMEOUT_S) is
+  # longer so the runner's own fallback fires first.
+  request_timeout_s: 90
   keep_alive: -1
   max_repair_retries: 1
   # Sent with every call. Ollama's default of 4096 silently truncates long

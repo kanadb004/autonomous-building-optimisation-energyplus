@@ -80,7 +80,7 @@ def run_ai(
     idf_path=DEFAULT_IDF,
     epw_path=DEFAULT_EPW,
     decision_interval_minutes: int | None = None,
-    timeout_s: float = 60.0,
+    timeout_s: float = agent_runner.STRUCTURED_TIMEOUT_S,
 ) -> Path:
     """Run the AI-controlled simulation and return its telemetry dir.
 
