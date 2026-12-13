@@ -171,7 +171,7 @@ def test_length_cut_is_flagged_truncated_and_repaired():
 def test_cli_seed_reaches_every_call():
     from abms.agent_runner import build_llm_agent, llm_overrides
 
-    args = type("A", (), {"seed": 5, "request_timeout_s": None})()
+    args = type("A", (), {"seed": 5, "request_timeout_s": None, "no_fallback": False})()
     agent, _, _ = build_llm_agent(llm_overrides(args))
     assert agent.seed == 5
     agent._client = StubClient([GOOD])
@@ -180,3 +180,23 @@ def test_cli_seed_reaches_every_call():
     agent._client = StubClient([GOOD])
     agent.warmup()
     assert agent._client.calls[0]["options"]["seed"] == 5
+
+
+def test_no_repair_goes_straight_to_failure():
+    import pytest
+
+    from abms.decision_parsing import DecisionParseError
+
+    agent = make_agent(["not json", GOOD], max_repair_retries=0)
+    with pytest.raises(DecisionParseError):
+        agent.propose(STATE, {}, {})
+    assert agent.last_stats["llm_calls"] == 1
+    assert agent.last_stats["repair_used"] is False
+
+
+def test_no_fallback_flag_sets_zero_retries():
+    from abms.agent_runner import build_llm_agent, llm_overrides
+
+    args = type("A", (), {"seed": 0, "request_timeout_s": None, "no_fallback": True})()
+    agent, _, _ = build_llm_agent(llm_overrides(args))
+    assert agent.max_repair_retries == 0

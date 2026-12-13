@@ -32,7 +32,7 @@ from abms.controllers.llm_agent import (
     record_call,
     strip_think,
 )
-from abms.controllers.rulebased import RuleBasedController
+from abms.controllers.rulebased import HoldLastController, RuleBasedController
 from abms.decision_parsing import DecisionParseError
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -256,6 +256,8 @@ async def run_agent_session(
     seed: int = 0,
     period_days: float | None = None,
     warmup: bool = True,
+    no_guardrail: bool = False,
+    no_fallback: bool = False,
 ) -> dict:
     """Run one AI-controlled simulation to completion.
 
@@ -263,7 +265,18 @@ async def run_agent_session(
     from the LLM rather than a fallback. Stops after max_decisions, or
     when the simulation goes quiet for STALL_TIMEOUT_S.
     """
+    if no_fallback:
+        fallback_controller = HoldLastController()
     fallback_controller = fallback_controller or RuleBasedController()
+
+    def substitute(state: dict) -> tuple:
+        """The runner-side replacement for a failed decision. A policy that
+        returns None (hold last) means the setpoints already in force."""
+        chosen = fallback_controller.decide(state)
+        if chosen is None:
+            held = state["current_setpoints"]
+            chosen = (held["heating_c"], held["cooling_c"])
+        return chosen
 
     params = StdioServerParameters(
         command=sys.executable,
@@ -290,6 +303,8 @@ async def run_agent_session(
             season,
             "--seed",
             str(seed),
+            *(["--no-guardrail"] if no_guardrail else []),
+            *(["--no-fallback"] if no_fallback else []),
         ],
         env={**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")},
     )
@@ -315,6 +330,8 @@ async def run_agent_session(
         season=season,
         seed=seed,
         warmup_s=warmup_s,
+        no_guardrail=no_guardrail,
+        no_fallback=no_fallback,
     )
 
     decisions_made = 0
@@ -446,7 +463,7 @@ async def run_agent_session(
 
                     if source in ("fallback-ollama-unavailable", "fallback-malformed-output"):
                         _log(f"[agent_runner] ALERT: {source} at {state.get('sim_datetime')} -- {fallback_reason}")
-                        heating_c, cooling_c = fallback_controller.decide(state)
+                        heating_c, cooling_c = substitute(state)
                         reasoning = f"[{source}] {fallback_reason}"
                         fallback_decisions += 1
                     else:
@@ -466,7 +483,7 @@ async def run_agent_session(
                         stats["parse_error"] = stats["parse_error"] or str(e)[:300]
                         source = "fallback-malformed-output"
                         schema_rejected = True
-                        heating_c, cooling_c = fallback_controller.decide(state)
+                        heating_c, cooling_c = substitute(state)
                         reasoning = f"[{source}] {e}"
                         fallback_decisions += 1
                         llm_decisions -= 1
@@ -546,6 +563,8 @@ def llm_overrides(args) -> dict:
     overrides = {"seed": args.seed}
     if args.request_timeout_s:
         overrides["request_timeout_s"] = args.request_timeout_s
+    if args.no_fallback:
+        overrides["max_repair_retries"] = 0
     return overrides
 
 
@@ -570,6 +589,8 @@ def main(argv=None) -> int:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--fake-llm", action="store_true", help="Answer with the rule-based decision; no Ollama.")
     parser.add_argument("--request-timeout-s", type=float, default=None, help="Overrides llm_agent.request_timeout_s.")
+    parser.add_argument("--no-guardrail", action="store_true", help="Apply requests unclamped; log the rules that would fire.")
+    parser.add_argument("--no-fallback", action="store_true", help="No repair retry and no substitute policy: hold the last setpoints.")
     parser.add_argument("--no-warmup", action="store_true", help="Skip the throwaway model-load call before the run.")
     args = parser.parse_args(argv)
     if args.fake_llm and args.mode == "native":
@@ -604,6 +625,8 @@ def main(argv=None) -> int:
             seed=args.seed,
             period_days=args.period_days,
             warmup=not args.no_warmup,
+            no_guardrail=args.no_guardrail,
+            no_fallback=args.no_fallback,
         )
     )
     print(json.dumps(report, indent=2))

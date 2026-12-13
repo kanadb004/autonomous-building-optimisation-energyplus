@@ -248,6 +248,7 @@ class SimulationRunner:
         snapshot = dict(record, occupied=occupied)
 
         decision = self.controller.decide(snapshot)
+        shadow = None
         if decision is None:
             # No change still means re-writing the last value; the actuator
             # never reverts on its own.
@@ -255,10 +256,18 @@ class SimulationRunner:
                 heating_c=self._applied_heating_c, cooling_c=self._applied_cooling_c, notes=[]
             )
         elif getattr(self.controller, "bypass_guardrails", False):
-            # Sanity-check path only: write the raw request unclamped, to
-            # prove the actuator really drives the thermostat's schedule.
+            # No guardrail: the request is written as is. The rules still run,
+            # for the log only, so the arm reports what they would have done.
             requested_heating_c, requested_cooling_c = decision
             result = guardrails.GuardrailResult(heating_c=requested_heating_c, cooling_c=requested_cooling_c, notes=[])
+            shadow = guardrails.validate(
+                requested_heating_c,
+                requested_cooling_c,
+                prev_heating_c=self._applied_heating_c,
+                prev_cooling_c=self._applied_cooling_c,
+                occupied=occupied,
+                limits=self.limits,
+            )
         else:
             requested_heating_c, requested_cooling_c = decision
             result = guardrails.validate(
@@ -274,14 +283,19 @@ class SimulationRunner:
         self._applied_heating_c = result.heating_c
         self._applied_cooling_c = result.cooling_c
 
-        self._log_decision(ts, occupied, decision, result)
+        self._log_decision(ts, occupied, decision, result, shadow)
+
+    def _plant_clipped(self, heating_c: float, cooling_c: float) -> bool:
+        """True if the plant cannot take these setpoints as given. The native
+        plant writes any value; the Sinergym plant overrides this."""
+        return False
 
     def _apply_setpoints(self, state, heating_c: float, cooling_c: float) -> None:
         ex = self.api.exchange
         ex.set_actuator_value(state, self._handles["heating_actuator"], heating_c)
         ex.set_actuator_value(state, self._handles["cooling_actuator"], cooling_c)
 
-    def _log_decision(self, ts: datetime, occupied: bool, decision, result) -> None:
+    def _log_decision(self, ts: datetime, occupied: bool, decision, result, shadow=None) -> None:
         entry = {
             "timestamp": ts.isoformat(),
             "run_id": self.run_id,
@@ -298,6 +312,10 @@ class SimulationRunner:
             "rule_ids": list(result.rule_ids),
             "decision_interval_min": self.decision_interval.total_seconds() / 60,
         }
+        if shadow is not None:
+            entry["shadow_rule_ids"] = list(shadow.rule_ids)
+            entry["shadow_notes"] = list(shadow.notes)
+            entry["plant_clip"] = self._plant_clipped(result.heating_c, result.cooling_c)
         self._decision_log_file.write(json.dumps(entry) + "\n")
         self._decision_log_file.flush()
         if self.on_decision is not None:

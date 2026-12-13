@@ -321,8 +321,9 @@ def is_autonomous(entry: dict | None, event: dict | None, shadow: bool = False) 
     Needs a valid first reply with no repair, an LLM source (no runner or
     deadline substitute, no native-to-structured switch), no guardrail rule
     fired (shadow_rule_ids when shadow is set), and an accepted, on-time
-    write. A plant clip would also disqualify it, but none is ever logged:
-    the guardrail limits equal the plant's action space, so it cannot fire.
+    write. A plant clip also disqualifies it; it is logged only in the
+    no-guardrail arm, since otherwise the guardrail limits equal the plant's
+    action space and it cannot fire.
     """
     if entry is None or event is None:
         return False
@@ -333,6 +334,8 @@ def is_autonomous(entry: dict | None, event: dict | None, shadow: bool = False) 
     if event.get("repair_used") or event.get("parse_error") or event.get("native_error_kind") or event.get("truncated"):
         return False
     if event.get("schema_rejected") or event.get("late") or event.get("write_accepted") is not True:
+        return False
+    if entry.get("plant_clip"):
         return False
     rules = entry.get("shadow_rule_ids") if shadow else entry.get("rule_ids")
     return not rules
@@ -356,7 +359,7 @@ def decision_outcome(entry: dict | None, event: dict | None, shadow: bool = Fals
         or event.get("write_accepted") is not True
     ):
         return "fallback"
-    if entry.get("shadow_rule_ids") if shadow else entry.get("rule_ids"):
+    if entry.get("plant_clip") or (entry.get("shadow_rule_ids") if shadow else entry.get("rule_ids")):
         return "guardrail_modified"
     if (
         event.get("repair_used")
@@ -519,7 +522,10 @@ def decision_metrics(run_dir, interval_min: float, window_start=None, window_day
         for rule in set(d["rule_ids"]):
             rule_counts[rule] = rule_counts.get(rule, 0) + 1
 
-    outcomes = [decision_outcome(d, e) for d, e in pairs]
+    # The no-guardrail arm logs the rules that would have fired; they stand in
+    # for rule_ids in the outcome shares.
+    shadow_arm = any("shadow_rule_ids" in d for d in entries)
+    outcomes = [decision_outcome(d, e, shadow=shadow_arm) for d, e in pairs]
     called = [e for e in events if e.get("llm_calls", 0) > 0]
     invalid = [e for e in called if e.get("parse_error") or e.get("native_error_kind")]
     kinds = {}
@@ -582,7 +588,7 @@ def decision_metrics(run_dir, interval_min: float, window_start=None, window_day
         "failures_per_1000": {k: 1000.0 * v / n if n else 0.0 for k, v in taxonomy.items()},
         "fault_events": len(_read_jsonl(run_dir / "faults.jsonl")),
     }
-    if any("shadow_rule_ids" in d for d in entries):
+    if shadow_arm:
         shadow = [d for d, _ in sourced if d.get("shadow_rule_ids")]
         out["shadow_intervention_rate_pct"] = _pct(len(shadow), len(sourced))
         out["shadow_autonomy_rate_pct"] = _pct(sum(1 for d, e in pairs if is_autonomous(d, e, shadow=True)), n)

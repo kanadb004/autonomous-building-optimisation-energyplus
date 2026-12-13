@@ -27,7 +27,7 @@ from abms import guardrails, metrics  # noqa: E402
 from abms.carbon import intensity_for_hour  # noqa: E402
 from abms.comfort import pmv_for_zone  # noqa: E402
 from abms.controllers.mcp_bridge import MCPBridgeController  # noqa: E402
-from abms.controllers.rulebased import RuleBasedController  # noqa: E402
+from abms.controllers.rulebased import HoldLastController, RuleBasedController  # noqa: E402
 from abms.datastore import SharedState  # noqa: E402
 from abms.decision_handshake import APPLIED_RESULT_TIMEOUT_S, DEFAULT_TIMEOUT_S, DecisionHandshake  # noqa: E402
 from abms.simulation import SimulationRunner  # noqa: E402
@@ -252,11 +252,17 @@ def main(argv=None) -> int:
     parser.add_argument("--climate", choices=["hot", "mixed", "cool"], default="mixed")
     parser.add_argument("--season", choices=["winter", "summer"], default="winter")
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--no-guardrail", action="store_true", help="Write requests unclamped; log the rules that would fire.")
+    parser.add_argument("--no-fallback", action="store_true", help="On a missed deadline keep the last setpoints.")
     args = parser.parse_args(argv)
 
     datastore = SharedState()
     handshake = DecisionHandshake(timeout_s=args.timeout_s)
-    controller = MCPBridgeController(handshake, fallback_controller=RuleBasedController())
+    controller = MCPBridgeController(
+        handshake,
+        fallback_controller=HoldLastController() if args.no_fallback else RuleBasedController(),
+        bypass_guardrails=args.no_guardrail,
+    )
 
     def on_decision(entry: dict) -> None:
         datastore.record_decision(entry)

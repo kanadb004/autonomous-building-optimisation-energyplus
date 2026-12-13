@@ -64,6 +64,13 @@ class SinergymRunner(SimulationRunner):
         self.seed = seed
         self.runperiod = runperiod
         self._action = None
+        self._action_bounds = None  # (low, high) of the env, set when it exists
+
+    def _plant_clipped(self, heating_c: float, cooling_c: float) -> bool:
+        if self._action_bounds is None:
+            return False
+        low, high = self._action_bounds
+        return not (low[0] <= heating_c <= high[0] and low[1] <= cooling_c <= high[1])
 
     def _apply_setpoints(self, state, heating_c: float, cooling_c: float) -> None:
         self._action = (heating_c, cooling_c)
@@ -119,6 +126,7 @@ class SinergymRunner(SimulationRunner):
         try:
             names = env.unwrapped.observation_variables
             low, high = env.action_space.low, env.action_space.high
+            self._action_bounds = (low, high)
             d0, m0, y0 = self.runperiod[:3]
             start = datetime(y0, m0, d0)
             obs, _ = env.reset(seed=self.seed)
