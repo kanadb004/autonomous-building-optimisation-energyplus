@@ -291,7 +291,7 @@ def main(argv=None) -> int:
     parser.add_argument("--decision-interval-minutes", type=int, default=15)
     parser.add_argument("--timeout-s", type=float, default=DEFAULT_TIMEOUT_S)
     parser.add_argument("--plant", choices=["native", "sinergym"], default="native")
-    parser.add_argument("--climate", choices=["hot", "mixed", "cool"], default="mixed")
+    parser.add_argument("--climate", choices=["hot", "mixed", "cool", "chicago"], default="mixed")
     parser.add_argument("--season", choices=["winter", "summer"], default="winter")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--no-guardrail", action="store_true", help="Write requests unclamped; log the rules that would fire.")

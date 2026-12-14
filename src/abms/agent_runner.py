@@ -588,6 +588,8 @@ def llm_overrides(args) -> dict:
     """Command-line values that replace config for the LLM agent. The run seed
     is always passed on, so the Ollama sampling is repeatable."""
     overrides = {"seed": args.seed, "encoding": args.encoding, "precision": args.precision}
+    if getattr(args, "model", None):
+        overrides["model"] = args.model
     if args.num_ctx:
         overrides["num_ctx"] = args.num_ctx
     if args.request_timeout_s:
@@ -597,7 +599,8 @@ def llm_overrides(args) -> dict:
     return overrides
 
 
-def main(argv=None) -> int:
+def run(argv=None) -> dict:
+    """Parse the command line, run one session and return its report."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--idf", default=str(DEFAULT_IDF))
     parser.add_argument("--epw", default=str(DEFAULT_EPW))
@@ -613,9 +616,10 @@ def main(argv=None) -> int:
         help="Overrides llm_agent.mode in config/default.yaml.",
     )
     parser.add_argument("--plant", choices=["native", "sinergym"], default="native")
-    parser.add_argument("--climate", choices=["hot", "mixed", "cool"], default="mixed")
+    parser.add_argument("--climate", choices=["hot", "mixed", "cool", "chicago"], default="mixed")
     parser.add_argument("--season", choices=["winter", "summer"], default="winter")
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--model", default=None, help="Ollama model tag. Overrides llm_agent.model and OLLAMA_MODEL.")
     parser.add_argument("--fake-llm", action="store_true", help="Answer with the rule-based decision; no Ollama.")
     parser.add_argument("--request-timeout-s", type=float, default=None, help="Overrides llm_agent.request_timeout_s.")
     parser.add_argument("--no-guardrail", action="store_true", help="Apply requests unclamped; log the rules that would fire.")
@@ -644,7 +648,7 @@ def main(argv=None) -> int:
     timeout_s = args.timeout_s if args.timeout_s is not None else (NATIVE_TIMEOUT_S if mode == "native" else STRUCTURED_TIMEOUT_S)
     max_decisions = expected_decision_count(args.period_days, decision_interval) + 2  # small buffer
 
-    report = asyncio.run(
+    return asyncio.run(
         run_agent_session(
             idf_path=args.idf,
             epw_path=args.epw,
@@ -667,7 +671,10 @@ def main(argv=None) -> int:
             faults={k: getattr(args, f"fault_{k}") for k in FAULT_FLAGS if getattr(args, f"fault_{k}") is not None},
         )
     )
-    print(json.dumps(report, indent=2))
+
+
+def main(argv=None) -> int:
+    print(json.dumps(run(argv), indent=2))
     return 0
 
 
