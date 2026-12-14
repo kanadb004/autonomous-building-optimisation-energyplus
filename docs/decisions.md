@@ -814,11 +814,13 @@ where each fault lands, not to compare):
 | dropped write, p 0.15 | 3 | handshake deadline (`deadline_fallback`, 3 late writes) | 66.7 / 0 / 20.8 / 12.5 | 777 s |
 | write latency 30 s | 24 | none: below the deadline | 87.5 / 0 / 12.5 / 0 | 1,038 s |
 
-- **Malformed reads never reach `skipped-read-failure`.** That source comes
-  only from the goals and history reads, which are not faulted. A state read
-  that fails twice makes the runner poll again, so the decision is delayed, not
-  lost. A state fault becomes a fallback only if repeated failures outlast the
-  deadline. Faulting the other two reads is a possible extension, not done.
+- **Malformed state reads are absorbed by the runner's re-poll.** The runner
+  re-reads once, and if that also fails it polls again, so a malformed read
+  costs wall time and never a decision. Only the state read is faulted, so
+  `skipped-read-failure` (which comes from the goals and history reads) does not
+  occur under this fault model. A state fault becomes a fallback only if the
+  failures outlast the deadline. The re-read is input validation and stays on
+  with or without the fallback policy.
 - **Stale reads leave the outcome shares alone**, as expected; they show in the
   energy and comfort figures. The malformed run absorbed every fault and gave
   the same actions as the latency run (139.93 kWh, 9.14 K h), so it serves as
@@ -828,13 +830,43 @@ where each fault lands, not to compare):
   deadline minus the reads and model time already spent). Per-decision p95
   was 119.5 s raw; net of the wait the p50 is 18.6 s.
 - **Latency below the deadline changes no outcome.** Per-decision p50 36.7 s
-  raw, 6.7 s net. Per-call model time in that run was 5-7 s against 12-18 s in
-  the other runs, with identical outputs; the cause is not known.
-- **Latency above the deadline** (fake model, deadline 2 s, latency 2.5 s, test
-  only): every decision falls back. While the runner is stuck on a late write
-  the next deadline can expire unseen, so some decisions have no event at all
-  and `late_submits` plus `decisions_without_event` is 24. Both count as
-  `fallback`.
-- With `--no-fallback`, a dropped or late write holds the last setpoints, so the
-  contrast shows for timeouts, malformed reads that outlast the deadline and
-  above-deadline latency, not for latency below it.
+  raw, 6.7 s net. The short model time in that run is explained below.
+- **Latency above the deadline leaves decisions with no event.** Test only,
+  fake model, deadline 5 s, latency 10 s: every write misses its deadline. While
+  the runner is stuck on a late write, the next deadlines expire unseen, so
+  some decisions have no event at all (about half here). They count as
+  `fallback`, and `decisions_without_event` is reported next to `late_submits`;
+  the two add up to the decisions in the window.
+- **Which no-fallback cells can differ from fallback-on.** The no-fallback
+  policy only changes what happens when something falls back, so it can differ
+  only where a fallback occurs: dropped writes, and latency above the deadline.
+  Latency below the deadline, stale reads and malformed reads cannot differ:
+  nothing falls back, and the re-read stays on in both arms. The fault study
+  therefore runs the no-fallback arm only for timeouts at 5, 10 and 20%,
+  latency 30 s and a fault-free control. Two identity checks (stale reads, and
+  latency 5 s, each with no-fallback against fallback-on on the same seed)
+  verify the claim during the pilot; if the outcomes differ, the dropped cells
+  are restored.
+
+### Per-call time in the latency run
+
+The latency run had a per-call p50 of 6.5 s against 17.0-18.5 s in the other
+three. The four runs were serial (each started seconds after the previous one
+ended, 14:08 to 14:54), so they did not overlap. Per call, the prompt token count
+is the same (3,023) but prompt evaluation took 0.1 s against 12-13 s, while
+generation time is unchanged (5.3 s against 5.0-6.3 s). Its 26 prompts were
+identical to those of the malformed run (same replies, same energy), so Ollama
+reused its prompt cache for them. Contention would lengthen the durations, not
+shorten one of them. The timeout run, which repeats the first ten prompts of the
+malformed run, had four calls at 0.0 s and the rest at 10-14 s, so the cache is
+intermittent, and which repeated prompts it keeps is not established. Replaying
+saved prompts would hit the same cache, so no replay was done.
+
+- The clean per-call p50 for first-time prompts is 17.0, 18.5 and 18.5 s, within
+  9% of the 18.6 s used in the budget. Nothing in the budget moves.
+- Cells that repeat another cell's prompts (the same seed and model, such as a
+  fault cell against its fault-free twin) can show a much lower call latency
+  from the cache. Compare latency from `prompt_eval_duration` and first-time
+  prompts, not from a repeated one.
+- Every measurement and sweep runs one model cell at a time per Ollama server,
+  with no other model load on the machine.

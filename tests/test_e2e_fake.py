@@ -123,13 +123,13 @@ def run_fake_with_faults(tmp_path, *flags):
 @pytest.mark.energyplus
 def test_dropped_writes_fall_back_at_the_deadline(tmp_path):
     out, summary, decisions, faults = run_fake_with_faults(
-        tmp_path, "--timeout-s", "3", "--fault-timeout-p", "0.5", "--fault-seed", "3"
+        tmp_path, "--timeout-s", "5", "--fault-timeout-p", "0.5", "--fault-seed", "3"
     )
     dropped = {f["sim_datetime"] for f in faults if f["kind"] == "timeout"}
     fell_back = {d["timestamp"] for d in decisions if d["decision_source"] == "deadline_fallback"}
     assert dropped and dropped == fell_back
-    # The wait is the deadline minus what the reads already used.
-    assert all(0 < f["injected_s"] <= 3.5 for f in faults if f["kind"] == "timeout")
+    # The wait is the deadline minus the few hundred ms the reads used.
+    assert all(3.5 <= f["injected_s"] <= 5.5 for f in faults if f["kind"] == "timeout")
     d = summary["decisions"]
     assert d["fault_events"] == len(faults) and d["fault_counts"]["timeout"] == len(dropped)
     assert d["fallbacks"]["l3_deadline"] == len(dropped)
@@ -141,7 +141,7 @@ def test_dropped_writes_fall_back_at_the_deadline(tmp_path):
 @pytest.mark.energyplus
 def test_latency_above_the_deadline_gives_late_writes(tmp_path):
     out, summary, decisions, faults = run_fake_with_faults(
-        tmp_path, "--timeout-s", "2", "--fault-latency-s", "2.5"
+        tmp_path, "--timeout-s", "5", "--fault-latency-s", "10"
     )
     d = summary["decisions"]
     # Every write misses its deadline. While the runner is stuck on one, the next
@@ -150,8 +150,7 @@ def test_latency_above_the_deadline_gives_late_writes(tmp_path):
     assert d["late_submits"] + d["decisions_without_event"] == 24
     assert d["fallbacks"]["l3_deadline"] == 24
     assert d["outcome_fallback_pct"] == pytest.approx(100.0)
-    # A write that finds no pending decision is refused without a latency fault.
-    assert 0 < d["fault_counts"]["latency"] <= d["late_submits"]
-    assert d["injected_s_total"] == pytest.approx(2.5 * d["fault_counts"]["latency"])
-    assert d["latency_net_p50_s"] < d["latency_p50_s"] - 2.0
+    assert d["fault_counts"]["latency"] == d["late_submits"]
+    assert d["injected_s_total"] == pytest.approx(10.0 * d["late_submits"])
+    assert d["latency_net_p50_s"] < d["latency_p50_s"] - 8.0
     assert finite(summary)
