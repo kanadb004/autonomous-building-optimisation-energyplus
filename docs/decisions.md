@@ -725,3 +725,47 @@ summary):
 
 The greedy run has no decision events; it logs 24 decisions in the window.
 These are single-seed, one-day checks of the plumbing, not comparisons.
+
+## Review of the ablation arms: deviations and fixes
+
+- **Raw cells run at precision 1 only, with their own deadline.** The raw
+  prompt is about 8k data tokens, and its evaluation alone took up to 191 s on
+  qwen3:4b, so the platform's 90 s request timeout and 120 s handshake deadline
+  would turn raw decisions into fallbacks and the encoding comparison would
+  measure the deadline, not the encoding. Raw cells use
+  `--request-timeout-s 400 --timeout-s 480` (about 2x the worst case); every
+  other cell keeps 90 s / 120 s. The rule is now one deadline per platform and
+  prompt condition, the same for every model. Raw cells inject no faults, and
+  the fault study does not use raw, so its deadline is unaffected. A cell with
+  more than 1% late decisions is still flagged. Precision 1 is about 25% fewer
+  tokens than full precision; one raw condition is about 23 h of qwen3:4b time
+  even so. The raw history window is not shortened: it must carry the same
+  information as the other encodings, only written differently.
+- **How token savings are reported.** Both the whole prompt and the data part
+  (prompt minus the fixed 1,185 tokens). Raw at full precision against toon at
+  precision 1 is 6.0x on the whole prompt and 13.1x on the data part;
+  json_pretty against toon at precision 1 is 1.5x and 2.2x. No single headline
+  ratio from older logs is quoted; these are the measured ones for this plant.
+- **Plant clips in the no-guardrail arm.** A request outside the action space
+  is clipped by the plant and counted as `guardrail_modified`. The guardrail
+  limits equal the action space, so every clip also fires the shadow bounds
+  rule and no share changes; the attribution table still shows the
+  `plant_clip` count in its own column, so actuator limits and the guardrail
+  stay visibly separate.
+- **RBC5Zone runs without the guardrail**, as it has since the Sinergym adapter
+  (it acts on the plant directly). Its decisions now carry the shadow fields, so
+  the baseline's would-be interventions are visible: the fake-LLM runs, which
+  replay the rule-based decisions, show 12.5%. Baselines are reported as
+  unguarded.
+- **Forced hold-last test.** With a 1 ms deadline the runner's reads raced the
+  deadline and it never submitted, so `late_submits` stayed 0 while all 24
+  decisions fell back. The outcome shares are right (the source is
+  `deadline_fallback`); late and rejected writes still need a check under a
+  realistic deadline with an injected timeout, which comes with fault
+  injection.
+- **`scripts/paper/` was never tracked.** A local exclude pattern meant for a
+  top-level `paper/` folder also matched `scripts/paper/`, so
+  `inspect_sinergym.py`, `check_ollama.py` (both cited above) and
+  `run_plant_week.py` (the greedy hook) existed only on one machine. The
+  pattern is now anchored and the three scripts are committed; any later
+  script there is tracked as usual.
