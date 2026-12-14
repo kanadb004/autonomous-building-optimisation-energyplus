@@ -1,0 +1,240 @@
+"""Matrix expansion, sharding, resume and aggregation (no EnergyPlus), plus
+one end-to-end quick sweep marked energyplus."""
+
+import json
+import os
+import subprocess
+import sys
+from collections import Counter
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / "scripts" / "paper"))
+
+import aggregate  # noqa: E402
+import sweep  # noqa: E402
+
+MATRIX = sweep.load_matrix()
+
+
+def counts(scope="core", **kw):
+    cells = sweep.expand(MATRIX, scope, **kw)
+    return Counter(c.study for c in cells), cells
+
+
+def test_core_runs_per_study():
+    by_study, cells = counts()
+    # The encoding study is 8 conditions: raw runs at precision 1 only.
+    assert by_study == {"baselines": 108, "benchmark": 126, "guardrail_ablation": 36, "encoding": 48, "faults": 84, "native_tools": 28}
+    assert len(cells) == len({c.cell_id for c in cells})
+
+
+def test_core_llm_decision_counts():
+    _, cells = counts()
+    decisions = Counter()
+    for c in cells:
+        if c.kind == "llm":
+            decisions[c.study] += c.days * 24
+    assert decisions == {"benchmark": 21168, "guardrail_ablation": 6048, "encoding": 3456, "faults": 6048, "native_tools": 2016}
+
+
+def test_full_scope_adds_to_core():
+    by_study, cells = counts("full")
+    ids_core = {c.cell_id for c in sweep.expand(MATRIX, "core")}
+    assert ids_core < {c.cell_id for c in cells}
+    assert by_study["plant_replication"] == 12 and by_study["baselines"] == 180 and by_study["guardrail_ablation"] == 210 and by_study["encoding"] == 96
+
+
+def test_faults_has_fourteen_conditions_on_qwen3_4b():
+    _, cells = counts(studies=["faults"])
+    assert {c.arm for c in cells}.__len__() == 14
+    assert {c.subject for c in cells} == {"qwen3:4b"}
+    assert sum(c.flags.get("no-fallback", False) is True for c in cells) == 5 * 6
+
+
+def test_raw_cells_alone_carry_their_own_deadlines():
+    _, cells = counts("full")
+    for c in cells:
+        has = {"request-timeout-s", "timeout-s", "num-ctx"} & set(c.flags)
+        assert bool(has) == c.arm.startswith("raw"), c.cell_id
+    raw = next(c for c in cells if c.arm.startswith("raw"))
+    assert raw.flags == {"encoding": "raw", "precision": 1, "request-timeout-s": 400, "timeout-s": 480, "num-ctx": 16384}
+
+
+def test_platform_assignment():
+    _, cells = counts(platform="colab")
+    assert {c.subject for c in cells} == {"qwen3:8b", "llama3.1:8b", "qwen3:14b"}
+    _, mac = counts(platform="mac")
+    assert not {c.cell_id for c in cells} & {c.cell_id for c in mac}
+    assert len(cells) + len(mac) == len(sweep.expand(MATRIX, "core"))
+
+
+def test_shards_are_disjoint_and_complete():
+    whole = {c.cell_id for c in sweep.expand(MATRIX, "core")}
+    parts = [{c.cell_id for c in sweep.expand(MATRIX, "core", shard=(i, 3))} for i in range(3)]
+    assert sum(len(p) for p in parts) == len(whole)
+    assert set().union(*parts) == whole
+
+
+def test_cell_id_shape():
+    c = sweep.expand(MATRIX, "core", studies=["benchmark"])[0]
+    assert c.cell_id.count("/") == 4 and c.cell_id.startswith("benchmark/sinergym-")
+    assert ":" not in c.cell_id
+
+
+def test_pending_controllers_are_expanded_but_not_runnable():
+    _, cells = counts(studies=["baselines"])
+    assert {c.subject for c in cells if c.subject in sweep.PENDING} == {"tuned_rbc", "ppo", "sac"}
+    assert set(sweep.CONTROLLERS) == {"rbc5zone", "rulebased", "greedy"}
+
+
+def test_estimate_prefers_measured_rates(tmp_path):
+    cells = sweep.expand(MATRIX, "core", studies=["native_tools"])[:1]
+    planned = sweep.estimate_hours(cells, MATRIX, tmp_path / "none.csv")
+    runs = tmp_path / "runs.csv"
+    runs.write_text("cell_id,study,model_or_controller,decisions,wall_s,s_per_decision,platform\n"
+                    f"benchmark/x/full/m/seed0,benchmark,{cells[0].subject},72,1,1.0,mac\n")
+    assert sweep.estimate_hours(cells, MATRIX, runs) < planned
+
+
+def test_atomic_write_leaves_no_temp_file(tmp_path):
+    target = tmp_path / "summary.json"
+    sweep.write_json_atomic(target, {"a": 1})
+    assert json.loads(target.read_text()) == {"a": 1}
+    assert [p.name for p in tmp_path.iterdir()] == ["summary.json"]
+
+
+def fake_cell(root: Path, study: str, seed: int, sha="aaa", fake=False) -> sweep.Cell:
+    cell = sweep.Cell(study, "llm", "sinergym", "mixed", "winter", "full", "m", seed, 1, "mac")
+    d = root / cell.cell_id
+    d.mkdir(parents=True)
+    (d / "summary.json").write_text(json.dumps({"total_kwh": 1.0, "decisions": {"fake_run": fake, "n": {"a": 1}}}))
+    (d / "manifest.json").write_text(json.dumps({"cell": sweep.asdict(cell), "cell_id": cell.cell_id, "git_sha": sha}))
+    return cell
+
+
+def test_finish_cell_prunes_and_marks_done(tmp_path):
+    cell = sweep.Cell("benchmark", "llm", "sinergym", "mixed", "winter", "full", "m", 0, 1, "mac")
+    d = tmp_path / cell.cell_id
+    d.mkdir(parents=True)
+    for name in ("telemetry.csv", "decisions.jsonl", "scratch.bin"):
+        (d / name).write_text("x")
+    (d / "sinergym").mkdir()
+    sweep.finish_cell(cell, d, {"total_kwh": 1}, "t0", 1.0, {}, {"git_sha": "a", "dirty": False})
+    assert {p.name for p in d.iterdir()} == {"telemetry.csv", "decisions.jsonl", "manifest.json", "summary.json"}
+
+
+def test_aggregate_flattens_and_rejects_bad_input(tmp_path):
+    fake_cell(tmp_path, "benchmark", 0)
+    fake_cell(tmp_path, "benchmark", 1)
+    rows = aggregate.collect(tmp_path, allow_fake=True)
+    assert len(rows) == 2 and rows[0]["decisions_n_a"] == 1 and rows[0]["seed"] == 0
+
+    fake_cell(tmp_path, "benchmark", 2, fake=True)
+    with pytest.raises(SystemExit, match="fake"):
+        aggregate.collect(tmp_path)
+
+
+def test_aggregate_fails_on_mixed_shas(tmp_path):
+    fake_cell(tmp_path, "benchmark", 0, sha="aaa")
+    fake_cell(tmp_path, "benchmark", 1, sha="bbb")
+    with pytest.raises(SystemExit, match="git SHAs"):
+        aggregate.collect(tmp_path)
+
+
+def test_accepted_extra_sha_is_allowed_and_unlisted_is_not(tmp_path):
+    fake_cell(tmp_path, "benchmark", 0, sha="aaa")
+    fake_cell(tmp_path, "benchmark", 1, sha="aaa")
+    fake_cell(tmp_path, "benchmark", 2, sha="bbb")
+    assert len(aggregate.collect(tmp_path, accepted={"bbb"})) == 3
+    with pytest.raises(SystemExit, match="accepted_shas"):
+        aggregate.collect(tmp_path, accepted=set())
+    with pytest.raises(SystemExit, match="accepted_shas"):
+        aggregate.collect(tmp_path, accepted={"ccc"})
+
+
+def test_accepted_shas_default_is_read_from_the_matrix():
+    assert aggregate.accepted_shas() == set()
+
+
+def test_reference_rows_are_derived_from_the_benchmark_run(tmp_path, monkeypatch):
+    seen = {}
+
+    def stub(run_dir, bands, threshold, **kw):
+        seen.update(kw, run_dir=run_dir)
+        return {"total_kwh": 3.0}
+
+    monkeypatch.setattr(aggregate.metrics, "paper_summary", stub)
+    cell = sweep.Cell("benchmark", "llm", "sinergym", "mixed", "winter", "full", "qwen3:4b", 0, 7, "mac")
+    d = tmp_path / cell.cell_id
+    d.mkdir(parents=True)
+    (d / "summary.json").write_text(json.dumps({"total_kwh": 9.0}))
+    (d / "manifest.json").write_text(json.dumps({"cell": sweep.asdict(cell), "cell_id": cell.cell_id, "git_sha": "aaa"}))
+    rows = aggregate.collect(tmp_path)
+    derived = [r for r in rows if r["derived"]]
+    assert seen["window_days"] == 3 and seen["run_dir"] == d
+    assert sorted(r["study"] for r in derived) == ["encoding", "faults"]
+    assert all(r["derived_from"] == cell.cell_id and r["days"] == 3 and r["total_kwh"] == 3.0 for r in derived)
+    assert len({r["cell_id"] for r in rows}) == 3
+    assert [r["total_kwh"] for r in rows if not r["derived"]] == [9.0]
+
+
+def test_dry_run_prices_models_raw_and_injected_waits():
+    plan = MATRIX["planning"]
+    cells = {c.cell_id: c for c in sweep.expand(MATRIX, "core")}
+    one = lambda study, subject, arm=None: next(  # noqa: E731
+        c for c in cells.values() if c.study == study and c.subject == subject and (arm is None or c.arm == arm))
+    none = Path("/nonexistent.csv")
+    hrs = lambda c: sweep.estimate_hours([c], MATRIX, none)  # noqa: E731
+    slow, fast = one("benchmark", "qwen3:4b"), one("benchmark", "phi4-mini")
+    assert hrs(slow) > hrs(fast)
+    assert abs(hrs(slow) - (168 * 33.4 + plan["sim_overhead_s"]) / 3600) < 1e-9
+    assert hrs(one("encoding", "qwen3:4b", "raw-p1")) > 3 * hrs(one("encoding", "qwen3:4b", "toon-p1"))
+    base = 72 * 33.4 + plan["sim_overhead_s"]
+    assert abs(hrs(one("faults", "qwen3:4b", "latency30")) - (base + 72 * 30) / 3600) < 1e-9
+    assert abs(hrs(one("faults", "qwen3:4b", "timeout10")) - (base + 72 * 0.10 * plan["unset_deadline_s"]) / 3600) < 1e-9
+
+
+def test_aggregate_skips_quick_under_a_real_root(tmp_path):
+    fake_cell(tmp_path, "benchmark", 0)
+    fake_cell(tmp_path / "quick", "benchmark", 0)
+    assert len(aggregate.collect(tmp_path)) == 1
+
+
+def test_aggregate_fails_without_manifest(tmp_path):
+    cell = fake_cell(tmp_path, "benchmark", 0)
+    (tmp_path / cell.cell_id / "manifest.json").unlink()
+    with pytest.raises(SystemExit, match="manifest"):
+        aggregate.collect(tmp_path)
+
+
+@pytest.mark.energyplus
+def test_quick_fake_sweep_then_aggregate_and_rerun_is_a_noop(tmp_path):
+    eplus = os.environ.get("EPLUS_PATH")
+    if not eplus:
+        pytest.skip("EPLUS_PATH not set")
+    env = {**os.environ, "ENERGYPLUS_DIR": eplus, "PYTHONPATH": f"{REPO_ROOT / 'src'}:{eplus}"}
+    sweep_cmd = [sys.executable, str(REPO_ROOT / "scripts/paper/sweep.py"), "--quick", "--fake-llm", "--out", str(tmp_path)]
+
+    def run(*extra):
+        return subprocess.run([*sweep_cmd, *extra], env=env, cwd=tmp_path, capture_output=True, text=True, timeout=3600)
+
+    # One baseline cell, then two benchmark cells.
+    first = run("--study", "baselines", "--shard", "0/108")
+    assert first.returncode == 0, first.stderr[-2000:]
+    second = run("--study", "benchmark", "--shard", "0/63")
+    assert second.returncode == 0, second.stderr[-2000:]
+    done = sorted((tmp_path / "quick").rglob("summary.json"))
+    assert len(done) == 3
+    again = run("--study", "benchmark", "--shard", "0/63")
+    assert "done 0," in again.stdout and "already done 2" in again.stdout
+
+    agg = subprocess.run([sys.executable, str(REPO_ROOT / "scripts/paper/aggregate.py"), "--root", str(tmp_path), "--quick", "--allow-fake"],
+                         env=env, capture_output=True, text=True)
+    assert agg.returncode == 0, agg.stderr
+    assert "3 runs" in agg.stdout
+    refused = subprocess.run([sys.executable, str(REPO_ROOT / "scripts/paper/aggregate.py"), "--root", str(tmp_path), "--quick"],
+                             env=env, capture_output=True, text=True)
+    assert refused.returncode != 0 and "fake" in refused.stderr

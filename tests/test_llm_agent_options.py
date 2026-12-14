@@ -10,10 +10,15 @@ class StubClient:
     def __init__(self, replies):
         self.replies = list(replies)
         self.calls = []
+        self.events = []
         self.prompt_eval_count = 100
+
+    def generate(self, **kwargs):
+        self.events.append(("unload", kwargs))
 
     def chat(self, **kwargs):
         self.calls.append(kwargs)
+        self.events.append(("chat", kwargs))
         return {
             "message": {"content": self.replies.pop(0)},
             "prompt_eval_count": self.prompt_eval_count,
@@ -117,6 +122,25 @@ def test_warmup_is_one_throwaway_call_with_keep_alive_forever():
     assert call["keep_alive"] == -1
     assert call["options"]["num_ctx"] == agent.num_ctx and call["options"]["num_predict"] == 8
     assert agent.last_stats["llm_calls"] == 0  # not counted as a decision call
+
+
+def test_warmup_unloads_first_then_the_first_decision_follows():
+    agent = make_agent([GOOD, GOOD])
+    agent.warmup()
+    agent.propose(STATE, {}, {})
+    kinds = [kind for kind, _ in agent._client.events]
+    assert kinds == ["unload", "chat", "chat"]
+    unload = agent._client.events[0][1]
+    assert unload["keep_alive"] == 0 and unload["model"] == "m"
+    assert agent._client.events[1][1]["options"]["num_predict"] == 8  # the warm-up call
+    assert agent._client.events[2][1]["options"]["num_predict"] != 8  # a decision
+
+
+def test_unload_failure_is_not_fatal():
+    agent = make_agent([GOOD])
+    agent._client.generate = lambda **kw: (_ for _ in ()).throw(ConnectionError("down"))
+    assert agent.warmup() >= 0
+    assert len(agent._client.calls) == 1
 
 
 def test_warmup_failure_is_not_fatal():

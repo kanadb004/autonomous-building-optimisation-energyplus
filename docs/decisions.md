@@ -870,3 +870,48 @@ saved prompts would hit the same cache, so no replay was done.
   prompts, not from a repeated one.
 - Every measurement and sweep runs one model cell at a time per Ollama server,
   with no other model load on the machine.
+
+## Sweep harness
+
+2026-12-14. `scripts/paper/sweep.py` turns `config/experiments.yaml` into run
+folders and `scripts/paper/aggregate.py` turns run folders into one CSV.
+
+- **Cache rule.** Every LLM cell unloads its model (`keep_alive: 0`) and then
+  warms it up, outside the run clock. Without the unload, cells that share a
+  seed and model repeat prompts and Ollama's prompt cache can serve them in
+  0.1 s instead of 12-13 s, which would bias latency comparisons between a cell
+  and its twin. The price is one model load per cell, about 4-17 s.
+- **Reference cell.** The fault-free default-prompt cell for the encoding and
+  faults studies is not run again. `aggregate.py` takes the benchmark's qwen3:4b
+  mixed runs and summarises them over their first 3 days, marked `derived`. That
+  is only valid if a short run is a prefix of a long one. A test checks it with
+  the fake model: a 3-day and a 7-day run from the same start and seed give
+  identical prompts for the first 72 decisions and identical telemetry over the
+  3 days. It passes, so no extra cell is run. A prompt or plant that depended on
+  run length would have made the reference a separate cell (6 more runs, about
+  4 h).
+- **Accepted SHAs.** `aggregate.py` fails when one study mixes git SHAs, unless
+  every SHA other than the main one is listed under `accepted_shas` in
+  `config/experiments.yaml` with the tag it belongs to. A re-run of only the
+  affected cells after a fix therefore needs a line there, which keeps a silent
+  mix from reaching a table.
+- **Dry-run hours.** `--dry-run` prices each model at its measured Mac call
+  median (qwen2.5:3b 18.6 s, qwen3:4b 33.4 s, phi4-mini 17.5 s, gemma4:e4b
+  25.0 s), raw prompts at 190 s, Colab at 9 s, adds the injected waits of the
+  faults study (latency per decision; a dropped decision costs one deadline, 70 s
+  until the deadline is set), and 90 s of overhead per run. Measured rates in
+  `runs.csv` override these. Core scope: 430 runs, 300.6 h in all, of which 261.8 h
+  on the Mac (346 runs) and 38.8 h on Colab (84 runs). By study: baselines 3.6 h,
+  benchmark 105.2 h, guardrail ablation 36.5 h, encoding 52.1 h, faults 73.3 h,
+  native tool-calling 29.9 h (studies mix platforms, so these do not split by
+  machine).
+- **Encoding study size.** Raw prompts run at precision 1 only, so the encoding
+  study is 8 conditions (3,456 decisions), not 9.
+- **First real cell.** One 2-day cell (benchmark, qwen2.5:3b, mixed winter,
+  seed 0) went through `sweep.py` and `aggregate.py` on a clean tree: 48 decisions
+  in 1,333 s (27.6 s per decision including the plant and the 9.2 s unload plus
+  warm-up), the manifest holds the Ollama version (0.40.22) and the model
+  digest, the folder is pruned to the kept files, a re-run is a no-op and the
+  aggregated row is finite. A first attempt without `EPLUS_PATH` in the
+  environment ended after 120 s with 0 decisions and was still reported as done;
+  a cell with far fewer decisions than its window now fails instead.

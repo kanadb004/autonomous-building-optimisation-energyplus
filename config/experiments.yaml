@@ -1,0 +1,152 @@
+# The experiment matrix, read by scripts/paper/sweep.py.
+# Plain lists, no templating. A cell is study x plant-climate-season x arm x
+# model-or-controller x seed. `flags` are agent_runner command-line flags.
+#
+# `core` is the minimum set. `full` adds seeds and models and includes every
+# core cell, so a full sweep after a core sweep only runs what is new.
+# A study with no `core` entry exists in `full` only.
+
+platforms:
+  mac: [qwen2.5:3b-instruct, qwen3:4b, phi4-mini, "gemma4:e4b"]
+  colab: [qwen3:8b, llama3.1:8b, qwen3:14b]
+  # Every non-LLM cell runs on the Mac.
+
+windows_days:
+  week: 7
+  short: 3
+
+# Handshake deadline in seconds for the faults study. Measure it from
+# fault-free pilot runs and set it before any faults cell runs; the sweep
+# refuses real faults cells while it is null.
+s4_deadline_s: null
+
+# Per-decision seconds for --dry-run, used until runs.csv has measured rates.
+# Mac figures are measured call medians per model; raw prompts and Colab are
+# planning values. A dropped decision costs one deadline (unset_deadline_s
+# until s4_deadline_s is set).
+planning:
+  mac_s_per_decision: {qwen2.5:3b-instruct: 18.6, qwen3:4b: 33.4, phi4-mini: 17.5, "gemma4:e4b": 25.0}
+  colab_s_per_decision: 9
+  raw_s_per_decision: 190
+  native_calls: 3
+  non_llm_run_s: 120
+  sim_overhead_s: 90
+  unset_deadline_s: 70
+
+# Raw prompts are long, so those cells get their own deadlines. Nothing else
+# overrides the platform defaults.
+raw_flags: {request-timeout-s: 400, timeout-s: 480, num-ctx: 16384}
+
+studies:
+  baselines:
+    kind: controller
+    controllers: [rbc5zone, rulebased, tuned_rbc, greedy, ppo, sac]
+    plant: sinergym
+    climates: [hot, mixed, cool]
+    seasons: [winter, summer]
+    window: week
+    seeds: {core: [0, 1, 2], full: [0, 1, 2, 3, 4]}
+
+  benchmark:
+    kind: llm
+    plant: sinergym
+    climates: [hot, mixed, cool]
+    seasons: [winter, summer]
+    window: week
+    seeds: {core: [0, 1, 2], full: [0, 1, 2, 3, 4]}
+    models:
+      core: [qwen2.5:3b-instruct, qwen3:4b, phi4-mini, "gemma4:e4b", qwen3:8b, llama3.1:8b, qwen3:14b]
+    variants:
+      - {arm: full, flags: {}}
+
+  guardrail_ablation:
+    kind: llm
+    plant: sinergym
+    climates: [hot, mixed, cool]
+    seasons: [winter, summer]
+    window: week
+    seeds: {core: [0, 1, 2], full: [0, 1, 2, 3, 4]}
+    models:
+      core: [qwen3:4b, qwen3:14b]
+      full: [qwen2.5:3b-instruct, qwen3:4b, phi4-mini, "gemma4:e4b", qwen3:8b, llama3.1:8b, qwen3:14b]
+    variants:
+      - {arm: no_guardrail, flags: {no-guardrail: true}}
+
+  # The default (json_pretty, full precision) is the benchmark's qwen3:4b mixed
+  # run summarised over its first 3 days, so it is not run again here. Raw runs
+  # at precision 1 only.
+  encoding:
+    kind: llm
+    plant: sinergym
+    climates: [mixed]
+    seasons: [winter, summer]
+    window: short
+    seeds: {core: [0, 1, 2]}
+    models:
+      core: [qwen3:4b]
+      full: [qwen3:4b, qwen3:8b]
+    variants:
+      - {arm: json_pretty-p1, flags: {encoding: json_pretty, precision: 1}}
+      - {arm: json_compact-p0, flags: {encoding: json_compact}}
+      - {arm: json_compact-p1, flags: {encoding: json_compact, precision: 1}}
+      - {arm: markdown-p0, flags: {encoding: markdown}}
+      - {arm: markdown-p1, flags: {encoding: markdown, precision: 1}}
+      - {arm: toon-p0, flags: {encoding: toon}}
+      - {arm: toon-p1, flags: {encoding: toon, precision: 1}}
+      - {arm: raw-p1, flags: {encoding: raw, precision: 1}, raw: true}
+
+  # 14 conditions, all on qwen3:4b. Fallback-off runs only where it can differ
+  # from fallback-on. `deadline` marks cells that take s4_deadline_s.
+  faults:
+    kind: llm
+    plant: sinergym
+    climates: [mixed]
+    seasons: [winter, summer]
+    window: short
+    seeds: {core: [0, 1, 2]}
+    models:
+      core: [qwen3:4b]
+    variants:
+      - {arm: latency2, flags: {fault-latency-s: 2}, deadline: true}
+      - {arm: latency5, flags: {fault-latency-s: 5}, deadline: true}
+      - {arm: latency10, flags: {fault-latency-s: 10}, deadline: true}
+      - {arm: latency30, flags: {fault-latency-s: 30}, deadline: true}
+      - {arm: timeout5, flags: {fault-timeout-p: 0.05}, deadline: true}
+      - {arm: timeout10, flags: {fault-timeout-p: 0.10}, deadline: true}
+      - {arm: timeout20, flags: {fault-timeout-p: 0.20}, deadline: true}
+      - {arm: malformed10, flags: {fault-malformed-p: 0.10}, deadline: true}
+      - {arm: stale10, flags: {fault-stale-p: 0.10}, deadline: true}
+      - {arm: nofallback-latency30, flags: {fault-latency-s: 30, no-fallback: true}, deadline: true}
+      - {arm: nofallback-timeout5, flags: {fault-timeout-p: 0.05, no-fallback: true}, deadline: true}
+      - {arm: nofallback-timeout10, flags: {fault-timeout-p: 0.10, no-fallback: true}, deadline: true}
+      - {arm: nofallback-timeout20, flags: {fault-timeout-p: 0.20, no-fallback: true}, deadline: true}
+      - {arm: nofallback-control, flags: {no-fallback: true}, deadline: true}
+
+  native_tools:
+    kind: llm
+    plant: sinergym
+    climates: [mixed]
+    seasons: [winter, summer]
+    window: short
+    seeds: {core: [0, 1]}
+    models:
+      core: [qwen2.5:3b-instruct, qwen3:4b, phi4-mini, "gemma4:e4b", qwen3:8b, llama3.1:8b, qwen3:14b]
+    variants:
+      - {arm: native, flags: {mode: native}}
+
+  # Native plant, Chicago. Full set only.
+  plant_replication:
+    kind: llm
+    plant: native
+    climates: [chicago]
+    seasons: [winter, summer]
+    window: week
+    seeds: {full: [0, 1, 2]}
+    models:
+      full: [qwen3:4b, qwen2.5:3b-instruct]
+    variants:
+      - {arm: full, flags: {}}
+
+# Git SHAs that may appear next to the main one inside a study, each with the
+# tag it belongs to. Entries are {sha, tag}.
+accepted_shas: []

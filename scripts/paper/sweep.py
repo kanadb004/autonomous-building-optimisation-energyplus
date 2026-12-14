@@ -1,0 +1,327 @@
+"""Run the experiment matrix in config/experiments.yaml, one resumable cell at a time.
+
+Usage: ENERGYPLUS_DIR=$EPLUS_PATH PYTHONPATH=src:$EPLUS_PATH \
+       python scripts/paper/sweep.py --scope core --platform mac [--study benchmark] [--shard 0/2]
+       python scripts/paper/sweep.py --dry-run --scope core
+       python scripts/paper/sweep.py --quick --fake-llm --study baselines
+
+A cell is done when its summary.json exists. A failed cell gets error.txt and is
+retried on the next invocation. The full scope is the whole matrix, core included.
+"""
+
+import argparse
+import csv
+import datetime
+import json
+import os
+import platform as host
+import shutil
+import statistics
+import subprocess
+import sys
+import time
+import traceback
+import urllib.request
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT / "src"))
+
+from abms import config, guardrails, idf_utils, metrics, orchestrator  # noqa: E402
+from abms.controllers.rbc5zone import RBC5ZoneController  # noqa: E402
+from abms.controllers.rulebased import GreedySetbackController, RuleBasedController  # noqa: E402
+
+MATRIX_PATH = REPO_ROOT / "config" / "experiments.yaml"
+KEEP = {
+    "telemetry.csv", "decisions.jsonl", "agent_events.jsonl", "prompts.jsonl.gz", "faults.jsonl",
+    "eplusout.err", "run_config.json", "manifest.json", "summary.json",
+}
+RUNS_COLUMNS = ["cell_id", "study", "model_or_controller", "decisions", "wall_s", "s_per_decision", "platform"]
+QUICK_DAYS = 2
+# Controllers not implemented yet: expanded and counted, not run.
+PENDING = {"tuned_rbc", "ppo", "sac"}
+CONTROLLERS = {
+    "rbc5zone": RBC5ZoneController,
+    "rulebased": RuleBasedController,
+    "greedy": lambda: GreedySetbackController(guardrails.SINERGYM_5ZONE_LIMITS),
+}
+
+
+@dataclass(frozen=True)
+class Cell:
+    study: str
+    kind: str  # controller or llm
+    plant: str
+    climate: str
+    season: str
+    arm: str
+    subject: str  # controller or model tag
+    seed: int
+    days: int
+    platform: str
+    flags: dict = field(default_factory=dict, hash=False, compare=False)
+    deadline: bool = False
+
+    @property
+    def cell_id(self) -> str:
+        return f"{self.study}/{self.plant}-{self.climate}-{self.season}/{self.arm}/{self.subject.replace(':', '_')}/seed{self.seed}"
+
+
+def load_matrix(path=MATRIX_PATH) -> dict:
+    return yaml.safe_load(Path(path).read_text())
+
+
+def expand(matrix: dict, scope: str = "core", studies=None, platform=None, shard=None, prefixes=None) -> list:
+    """Cells of the chosen scope (full includes core), sorted by id, filtered, then
+    one shard i/n of what is left."""
+    on_colab = {m for m in matrix["platforms"]["colab"]}
+    cells = {}
+    for name, st in matrix["studies"].items():
+        if studies and name not in studies:
+            continue
+        def pick(d):
+            return (d.get("full") or d.get("core")) if scope == "full" else d.get("core")
+
+        seeds = pick(st["seeds"])
+        if not seeds:
+            continue
+        if st["kind"] == "controller":
+            subjects, variants = st["controllers"], [{"arm": "controller", "flags": {}}]
+        else:
+            subjects, variants = pick(st["models"]), st["variants"]
+        for climate in st["climates"]:
+            for season in st["seasons"]:
+                for variant in variants:
+                    flags = dict(variant["flags"])
+                    if variant.get("raw"):
+                        flags.update(matrix["raw_flags"])
+                    for subject in subjects:
+                        where = "colab" if subject in on_colab else "mac"
+                        for seed in seeds:
+                            cell = Cell(name, st["kind"], st["plant"], climate, season, variant["arm"], subject, seed,
+                                        matrix["windows_days"][st["window"]], where, flags, bool(variant.get("deadline")))
+                            cells[cell.cell_id] = cell
+    chosen = [c for _, c in sorted(cells.items()) if not platform or c.platform == platform]
+    if prefixes:
+        chosen = [c for c in chosen if c.cell_id.startswith(tuple(prefixes))]
+    if shard:
+        i, n = shard
+        chosen = chosen[i::n]
+    return chosen
+
+
+def injected_wait_s(cell: Cell, matrix: dict) -> float:
+    """Seconds the fault injection adds: a latency wait per decision, a full
+    deadline per dropped decision."""
+    deadline = matrix["s4_deadline_s"] or matrix["planning"]["unset_deadline_s"]
+    n = cell.days * 24
+    latency = min(float(cell.flags.get("fault-latency-s", 0)), deadline)
+    return n * latency + n * float(cell.flags.get("fault-timeout-p", 0)) * deadline
+
+
+def estimate_hours(cells: list, matrix: dict, runs_csv: Path) -> float:
+    """sum(decisions x s per decision) + injected waits + per-run overhead.
+    Measured rates in runs.csv (same model, raw or not) override the planning ones."""
+    plan = matrix["planning"]
+    seen = {}
+    if runs_csv.exists():
+        for r in csv.DictReader(runs_csv.open()):
+            seen.setdefault((r["model_or_controller"], r["cell_id"].split("/")[2].startswith("raw")), []).append(float(r["s_per_decision"]))
+    total = 0.0
+    for c in cells:
+        if c.kind == "controller":
+            total += plan["non_llm_run_s"]
+            continue
+        raw = c.arm.startswith("raw")
+        if (c.subject, raw) in seen:
+            rate = statistics.median(seen[(c.subject, raw)])
+        elif raw:
+            rate = plan["raw_s_per_decision"]
+        else:
+            rate = plan["mac_s_per_decision"].get(c.subject, plan["colab_s_per_decision"]) if c.platform == "mac" else plan["colab_s_per_decision"]
+            rate *= plan["native_calls"] if c.flags.get("mode") == "native" else 1
+        total += c.days * 24 * rate + injected_wait_s(c, matrix) + plan["sim_overhead_s"]
+    return total / 3600
+
+
+def write_json_atomic(path: Path, obj) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(obj, indent=2, default=str) + "\n")
+    os.replace(tmp, path)
+
+
+def git_state() -> dict:
+    run = lambda *a: subprocess.run(["git", *a], cwd=REPO_ROOT, capture_output=True, text=True).stdout.strip()  # noqa: E731
+    return {"git_sha": run("rev-parse", "HEAD"), "dirty": bool(run("status", "--porcelain"))}
+
+
+def tool_versions(models: set) -> dict:
+    """Best effort: a missing tool is recorded as null, never an error."""
+    from importlib import metadata
+
+    out = {"python": sys.version.split()[0], "energyplus": Path(os.environ.get("ENERGYPLUS_DIR", "")).name or None}
+    try:
+        out["sinergym"] = metadata.version("sinergym")
+    except Exception:
+        out["sinergym"] = None
+    host_url = config.llm_agent_config()["host"]
+    try:
+        out["ollama"] = json.load(urllib.request.urlopen(f"{host_url}/api/version", timeout=5))["version"]
+        import ollama
+
+        digests = {m.model: m.digest for m in ollama.Client(host=host_url).list().models}
+        out["model_digests"] = {m: digests.get(m) for m in models}
+    except Exception:
+        out["ollama"], out["model_digests"] = None, {}
+    return out
+
+
+def host_class() -> str:
+    return "mac" if host.system() == "Darwin" else "colab" if Path("/content").exists() else "linux"
+
+
+def window_dates(season: str, days: int, paper: dict) -> list:
+    m0, d0, *_ = paper["windows"][season]
+    end = datetime.date(1991, m0, d0) + datetime.timedelta(days=days - 1)
+    return [m0, d0, end.month, end.day]
+
+
+def run_cell(cell: Cell, cell_dir: Path, matrix: dict, fake: bool) -> dict:
+    paper = config.load()["paper"]
+    cfg = config.load()
+    window = window_dates(cell.season, cell.days, paper) if cell.plant == "sinergym" else None
+    if cell.kind == "controller":
+        from abms.sinergym_plant import runperiod_for_window
+
+        controller = CONTROLLERS[cell.subject]()
+        run_dir = orchestrator.run_single(
+            cell.subject, cell_dir, cell.cell_id.replace("/", "_"), plant="sinergym", controller=controller,
+            decision_interval_minutes=paper["decision_interval_minutes"], env_id=paper["climates"][cell.climate],
+            seed=cell.seed, runperiod=runperiod_for_window(window),
+        )
+        for child in run_dir.iterdir():
+            shutil.move(child, cell_dir / child.name)
+        run_dir.rmdir()
+    else:
+        from abms import agent_runner
+
+        argv = ["--plant", cell.plant, "--climate", cell.climate, "--season", cell.season, "--seed", str(cell.seed),
+                "--period-days", str(cell.days), "--output-dir", str(cell_dir), "--run-id", cell.cell_id.replace("/", "_"),
+                "--decision-interval-minutes", str(paper["decision_interval_minutes"])]
+        if cell.plant == "native":
+            m0, d0, m1, d1 = window_dates(cell.season, cell.days, paper)
+            idf = idf_utils.with_run_period(orchestrator.DEFAULT_IDF, m0, d0, m1, d1, cell_dir / "building.idf")
+            argv += ["--idf", str(idf), "--epw", str(orchestrator.DEFAULT_EPW)]
+        flags = dict(cell.flags)
+        if cell.deadline and not fake:
+            flags["timeout-s"] = matrix["s4_deadline_s"]
+        for key, value in flags.items():
+            argv += [f"--{key}"] if value is True else [f"--{key}", str(value)]
+        argv += ["--fake-llm"] if fake else ["--model", cell.subject]
+        agent_runner.run(argv)
+    errs = sorted(p for p in cell_dir.rglob("eplusout.err") if p.parent != cell_dir)
+    if errs:
+        shutil.copy(errs[-1], cell_dir / "eplusout.err")
+    bands = paper["comfort_bands"]
+    threshold = paper["peak_demand_kw_threshold_by_climate"].get(cell.climate, cfg["peak_demand_kw_threshold"])
+    summary = metrics.paper_summary(cell_dir, bands, threshold)
+    expected = cell.days * 24
+    if (summary.get("n_decisions") or 0) < 0.9 * expected:
+        raise RuntimeError(f"run ended early: {summary.get('n_decisions')} of about {expected} decisions")
+    return summary
+
+
+def finish_cell(cell: Cell, cell_dir: Path, summary: dict, started: str, wall_s: float, versions: dict, git: dict) -> None:
+    """Manifest, prune, then summary.json last: its presence means the cell is done."""
+    write_json_atomic(cell_dir / "manifest.json", {
+        "cell": asdict(cell), "cell_id": cell.cell_id, "seed": cell.seed, **git, **versions,
+        "platform": cell.platform, "host_class": host_class(), "hostname": host.node(), "started": started,
+        "ended": datetime.datetime.now().isoformat(timespec="seconds"), "wall_s": wall_s,
+    })
+    for path in cell_dir.iterdir():
+        if path.name not in KEEP:
+            shutil.rmtree(path) if path.is_dir() else path.unlink()
+    write_json_atomic(cell_dir / "summary.json", summary)
+
+
+def append_run(runs_csv: Path, cell: Cell, summary: dict, wall_s: float) -> None:
+    n = summary.get("n_decisions") or 0
+    fresh = not runs_csv.exists()
+    with runs_csv.open("a", newline="") as f:
+        w = csv.writer(f)
+        if fresh:
+            w.writerow(RUNS_COLUMNS)
+        spd = (wall_s - (summary.get("warmup_s") or 0)) / n if n else ""
+        w.writerow([cell.cell_id, cell.study, cell.subject, n, round(wall_s, 1), round(spd, 2) if spd != "" else "", cell.platform])
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--study", action="append", help="repeatable; default all")
+    p.add_argument("--scope", choices=["core", "full"], default="core", help="full is the whole matrix, core included")
+    p.add_argument("--platform", choices=["mac", "colab"])
+    p.add_argument("--cell", action="append", help="repeatable; only cells whose id starts with this")
+    p.add_argument("--shard", help="i/n: this process runs every n-th cell from i")
+    p.add_argument("--quick", action="store_true", help=f"{QUICK_DAYS}-day windows, written under <out>/quick")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--out", default=str(REPO_ROOT / "results" / "paper"))
+    p.add_argument("--fake-llm", action="store_true", help="rule-based stand-in for the model; needs --quick")
+    p.add_argument("--matrix", default=str(MATRIX_PATH))
+    args = p.parse_args(argv)
+    if args.fake_llm and not args.quick:
+        p.error("--fake-llm writes fake results and needs --quick")
+    shard = tuple(int(x) for x in args.shard.split("/")) if args.shard else None
+    matrix = load_matrix(args.matrix)
+    cells = expand(matrix, args.scope, args.study, args.platform, shard, args.cell)
+    if args.quick:
+        cells = [Cell(**{**asdict(c), "days": QUICK_DAYS}) for c in cells]
+    out = Path(args.out)
+    root = out / "quick" if args.quick else out
+    runs_csv = root / "runs.csv"
+
+    if args.dry_run:
+        for study in dict.fromkeys(c.study for c in cells):
+            mine = [c for c in cells if c.study == study]
+            print(f"{study}: {len(mine)} runs, {sum(c.days * 24 for c in mine if c.kind == 'llm')} LLM decisions, "
+                  f"{estimate_hours(mine, matrix, runs_csv):.1f} h")
+        for where in ("mac", "colab"):
+            mine = [c for c in cells if c.platform == where]
+            print(f"{where}: {len(mine)} runs, {estimate_hours(mine, matrix, runs_csv):.1f} h")
+        print(f"total: {len(cells)} runs, {estimate_hours(cells, matrix, runs_csv):.1f} h")
+        return 0
+    git = git_state()
+    if git["dirty"] and not args.quick:
+        p.error("the working tree is dirty; commit first (--quick may run dirty)")
+    if not args.fake_llm and any(c.deadline for c in cells) and matrix["s4_deadline_s"] is None:
+        p.error("s4_deadline_s is not set in the matrix; measure it from pilot runs before any faults cell runs")
+    todo = [c for c in cells if not (root / c.cell_id / "summary.json").exists()]
+    versions = tool_versions({c.subject for c in todo if c.kind == "llm"}) if todo and not args.fake_llm else {}
+    done = failed = pending = 0
+    for n, cell in enumerate(todo, 1):
+        if cell.subject in PENDING:
+            pending += 1
+            continue
+        cell_dir = root / cell.cell_id
+        shutil.rmtree(cell_dir, ignore_errors=True)
+        cell_dir.mkdir(parents=True)
+        print(f"[{n}/{len(todo)}] {cell.cell_id}", flush=True)
+        started, t0 = datetime.datetime.now().isoformat(timespec="seconds"), time.monotonic()
+        try:
+            summary = run_cell(cell, cell_dir, matrix, args.fake_llm)
+            wall = time.monotonic() - t0
+            finish_cell(cell, cell_dir, summary, started, wall, versions, git)
+            append_run(runs_csv, cell, summary, wall)
+            done += 1
+        except (Exception, SystemExit):
+            (cell_dir / "error.txt").write_text(traceback.format_exc())
+            failed += 1
+            print(f"  failed, see {cell_dir / 'error.txt'}", flush=True)
+    print(f"done {done}, already done {len(cells) - len(todo)}, failed {failed}, controllers not implemented {pending}")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
