@@ -74,7 +74,7 @@ def load_matrix(path=MATRIX_PATH) -> dict:
     return yaml.safe_load(Path(path).read_text())
 
 
-def expand(matrix: dict, scope: str = "core", studies=None, platform=None, shard=None) -> list:
+def expand(matrix: dict, scope: str = "core", studies=None, platform=None, shard=None, prefixes=None) -> list:
     """Cells of the chosen scope (full includes core), sorted by id, filtered, then
     one shard i/n of what is left."""
     on_colab = {m for m in matrix["platforms"]["colab"]}
@@ -105,6 +105,8 @@ def expand(matrix: dict, scope: str = "core", studies=None, platform=None, shard
                                         matrix["windows_days"][st["window"]], where, flags, bool(variant.get("deadline")))
                             cells[cell.cell_id] = cell
     chosen = [c for _, c in sorted(cells.items()) if not platform or c.platform == platform]
+    if prefixes:
+        chosen = [c for c in chosen if c.cell_id.startswith(tuple(prefixes))]
     if shard:
         i, n = shard
         chosen = chosen[i::n]
@@ -258,6 +260,7 @@ def main(argv=None) -> int:
     p.add_argument("--study", action="append", help="repeatable; default all")
     p.add_argument("--scope", choices=["core", "full"], default="core", help="full is the whole matrix, core included")
     p.add_argument("--platform", choices=["mac", "colab"])
+    p.add_argument("--cell", action="append", help="repeatable; only cells whose id starts with this")
     p.add_argument("--shard", help="i/n: this process runs every n-th cell from i")
     p.add_argument("--quick", action="store_true", help=f"{QUICK_DAYS}-day windows, written under <out>/quick")
     p.add_argument("--dry-run", action="store_true")
@@ -269,7 +272,7 @@ def main(argv=None) -> int:
         p.error("--fake-llm writes fake results and needs --quick")
     shard = tuple(int(x) for x in args.shard.split("/")) if args.shard else None
     matrix = load_matrix(args.matrix)
-    cells = expand(matrix, args.scope, args.study, args.platform, shard)
+    cells = expand(matrix, args.scope, args.study, args.platform, shard, args.cell)
     if args.quick:
         cells = [Cell(**{**asdict(c), "days": QUICK_DAYS}) for c in cells]
     out = Path(args.out)
