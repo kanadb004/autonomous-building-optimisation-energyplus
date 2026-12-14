@@ -93,6 +93,7 @@ def test_every_baseline_arm_can_be_built(tmp_path, monkeypatch):
     assert ctrl.decide({"occupied": True}) == (ctrl.occupied_heat_c, ctrl.occupied_cool_c)
     expected = sweep.yaml.safe_load(sweep.TUNED_RBC_PATH.read_text())["params"]["mixed"]["summer"]["setpoints"]
     assert ctrl.unoccupied_cool_c == expected["unoccupied_cool_c"]
+    pytest.importorskip("gymnasium")
     rl_cell = next(c for c in cells if c.subject == "sac" and c.climate == "cool")
     assert sweep.policy_path(rl_cell).parts[-3:] == ("rl", "sac_cool", "model.zip")
     monkeypatch.setattr(sweep, "RL_DIR", tmp_path)
