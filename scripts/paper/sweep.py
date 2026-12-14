@@ -12,6 +12,7 @@ retried on the next invocation. The full scope is the whole matrix, core include
 import argparse
 import csv
 import datetime
+import hashlib
 import json
 import os
 import platform as host
@@ -41,13 +42,34 @@ KEEP = {
 }
 RUNS_COLUMNS = ["cell_id", "study", "model_or_controller", "decisions", "wall_s", "s_per_decision", "platform"]
 QUICK_DAYS = 2
-# Controllers not implemented yet: expanded and counted, not run.
-PENDING = {"tuned_rbc", "ppo", "sac"}
+TUNED_RBC_PATH = REPO_ROOT / "config" / "tuned_rbc.yaml"
+RL_DIR = REPO_ROOT / "results" / "paper" / "rl"
 CONTROLLERS = {
     "rbc5zone": RBC5ZoneController,
     "rulebased": RuleBasedController,
     "greedy": lambda: GreedySetbackController(guardrails.SINERGYM_5ZONE_LIMITS),
 }
+
+
+def policy_path(cell) -> Path:
+    """The trained policy of a ppo or sac cell: one per algorithm and climate."""
+    return RL_DIR / f"{cell.subject}_{cell.climate}" / "model.zip"
+
+
+def build_controller(cell):
+    """tuned_rbc reads its setpoints for the cell's climate and season from
+    config/tuned_rbc.yaml; ppo and sac load their saved policy."""
+    if cell.subject == "tuned_rbc":
+        tuned = yaml.safe_load(TUNED_RBC_PATH.read_text())["params"][cell.climate][cell.season]
+        return RuleBasedController(**tuned["setpoints"])
+    if cell.subject in ("ppo", "sac"):
+        from abms.rl import PolicyController
+
+        path = policy_path(cell)
+        if not path.exists():
+            raise FileNotFoundError(f"no trained policy at {path}")
+        return PolicyController(path)
+    return CONTROLLERS[cell.subject]()
 
 
 @dataclass(frozen=True)
@@ -224,7 +246,7 @@ def run_cell(cell: Cell, cell_dir: Path, matrix: dict, fake: bool) -> dict:
     if cell.kind == "controller":
         from abms.sinergym_plant import runperiod_for_window
 
-        controller = CONTROLLERS[cell.subject]()
+        controller = build_controller(cell)
         run_dir = orchestrator.run_single(
             cell.subject, cell_dir, cell.cell_id.replace("/", "_"), plant="sinergym", controller=controller,
             decision_interval_minutes=paper["decision_interval_minutes"], env_id=paper["climates"][cell.climate],
@@ -327,11 +349,8 @@ def main(argv=None) -> int:
         p.error("s4_deadline_s is not set in the matrix; measure it from pilot runs before any faults cell runs")
     todo = [c for c in cells if not (root / c.cell_id / "summary.json").exists()]
     versions = tool_versions({c.subject for c in todo if c.kind == "llm"}) if todo and not args.fake_llm else {}
-    done = failed = pending = 0
+    done = failed = 0
     for n, cell in enumerate(todo, 1):
-        if cell.subject in PENDING:
-            pending += 1
-            continue
         cell_dir = root / cell.cell_id
         shutil.rmtree(cell_dir, ignore_errors=True)
         cell_dir.mkdir(parents=True)
@@ -341,14 +360,15 @@ def main(argv=None) -> int:
         try:
             summary = run_cell(cell, cell_dir, matrix, args.fake_llm)
             wall = time.monotonic() - t0
-            finish_cell(cell, cell_dir, summary, started, wall, {**versions, **power}, git)
+            extra = {"policy_sha256": hashlib.sha256(policy_path(cell).read_bytes()).hexdigest()} if cell.subject in ("ppo", "sac") else {}
+            finish_cell(cell, cell_dir, summary, started, wall, {**versions, **power, **extra}, git)
             append_run(runs_csv, cell, summary, wall)
             done += 1
         except (Exception, SystemExit):
             (cell_dir / "error.txt").write_text(traceback.format_exc())
             failed += 1
             print(f"  failed, see {cell_dir / 'error.txt'}", flush=True)
-    print(f"done {done}, already done {len(cells) - len(todo)}, failed {failed}, controllers not implemented {pending}")
+    print(f"done {done}, already done {len(cells) - len(todo)}, failed {failed}")
     return 1 if failed else 0
 
 
