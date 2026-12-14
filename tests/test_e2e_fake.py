@@ -98,3 +98,58 @@ def test_rulebased_and_fake_llm_report_the_same_window(tmp_path):
     assert rb["n_decisions"] == 24
     assert fk["decisions"]["decisions"] == 24
     assert finite(fk)
+
+
+def run_fake_with_faults(tmp_path, *flags):
+    eplus = os.environ.get("EPLUS_PATH")
+    if not eplus:
+        pytest.skip("EPLUS_PATH not set")
+    env = {**os.environ, "ENERGYPLUS_DIR": eplus, "PYTHONPATH": f"{REPO_ROOT / 'src'}:{eplus}"}
+    out = tmp_path / "run"
+    cmd = [
+        sys.executable, "-m", "abms.agent_runner", "--plant", "sinergym", "--climate", "mixed",
+        "--season", "winter", "--seed", "0", "--period-days", "1", "--fake-llm",
+        "--output-dir", str(out), *flags,
+    ]
+    subprocess.run(cmd, env=env, cwd=tmp_path, check=True, timeout=900)
+    cfg = config.load()["paper"]
+    summary = metrics.paper_summary(out, cfg["comfort_bands"], cfg["peak_demand_kw_threshold_by_climate"]["mixed"])
+    window = metrics.resolve_window(out)
+    lines = lambda name: [json.loads(x) for x in (out / name).read_text().splitlines()]
+    in_window = lambda rows, key: [r for r in rows if metrics._in_window(r[key], window)]
+    return out, summary, in_window(lines("decisions.jsonl"), "timestamp"), in_window(lines("faults.jsonl"), "sim_datetime")
+
+
+@pytest.mark.energyplus
+def test_dropped_writes_fall_back_at_the_deadline(tmp_path):
+    out, summary, decisions, faults = run_fake_with_faults(
+        tmp_path, "--timeout-s", "3", "--fault-timeout-p", "0.5", "--fault-seed", "3"
+    )
+    dropped = {f["sim_datetime"] for f in faults if f["kind"] == "timeout"}
+    fell_back = {d["timestamp"] for d in decisions if d["decision_source"] == "deadline_fallback"}
+    assert dropped and dropped == fell_back
+    assert all(f["injected_s"] >= 2.5 for f in faults if f["kind"] == "timeout")
+    d = summary["decisions"]
+    assert d["fault_events"] == len(faults) and d["fault_counts"]["timeout"] == len(dropped)
+    assert d["fallbacks"]["l3_deadline"] == len(dropped)
+    assert d["outcome_fallback_pct"] == pytest.approx(100.0 * len(dropped) / 24)
+    assert d["late_submits"] >= len(dropped)
+    assert finite(summary)
+
+
+@pytest.mark.energyplus
+def test_latency_above_the_deadline_gives_late_writes(tmp_path):
+    out, summary, decisions, faults = run_fake_with_faults(
+        tmp_path, "--timeout-s", "2", "--fault-latency-s", "2.5"
+    )
+    d = summary["decisions"]
+    # Every write misses its deadline. While the runner is stuck on one, the next
+    # deadline can pass unseen: those decisions have no event but still fall back.
+    assert d["late_submits"] > 0
+    assert d["late_submits"] + d["decisions_without_event"] == 24
+    assert d["fallbacks"]["l3_deadline"] == 24
+    assert d["outcome_fallback_pct"] == pytest.approx(100.0)
+    assert d["fault_counts"]["latency"] == d["late_submits"]
+    assert d["injected_s_total"] == pytest.approx(2.5 * d["late_submits"])
+    assert d["latency_net_p50_s"] < d["latency_p50_s"] - 2.0
+    assert finite(summary)

@@ -12,6 +12,7 @@ changes the agent's behaviour.
 import argparse
 import queue as _queue
 import sys
+import time
 from collections import defaultdict
 from pathlib import Path
 from typing import Annotated
@@ -29,6 +30,7 @@ from abms.comfort import pmv_for_zone  # noqa: E402
 from abms.controllers.mcp_bridge import MCPBridgeController  # noqa: E402
 from abms.controllers.rulebased import HoldLastController, RuleBasedController  # noqa: E402
 from abms.datastore import SharedState  # noqa: E402
+from abms.faults import FaultConfig, FaultInjector  # noqa: E402
 from abms.decision_handshake import APPLIED_RESULT_TIMEOUT_S, DEFAULT_TIMEOUT_S, DecisionHandshake  # noqa: E402
 from abms.simulation import SimulationRunner  # noqa: E402
 from abms.telemetry import ZONE_NAMES  # noqa: E402
@@ -45,6 +47,7 @@ def build_server(
     peak_demand_kw_threshold: float | None = None,
     limits: guardrails.Limits = guardrails.DEFAULT_LIMITS,
     comfort_bands: dict | None = None,
+    injector: FaultInjector | None = None,
 ) -> FastMCP:
     """Build the FastMCP app. Kept out of main() so tests can construct a
     server without starting EnergyPlus."""
@@ -64,6 +67,12 @@ def build_server(
         latest = datastore.latest()
         if latest is None:
             return {"error": "No simulation state recorded yet."}
+        # Faults apply only to reads made while a decision is awaited.
+        faulty = injector is not None and handshake.awaiting_decision
+        stamp = latest["timestamp"]
+        history_rows = datastore.history()
+        if faulty:
+            latest = injector.maybe_stale(latest, history_rows, stamp)
         month = int(latest["timestamp"][5:7])
         zones = {
             z: {
@@ -74,9 +83,8 @@ def build_server(
             for z in ZONE_NAMES
         }
         total_occupants = sum(z["occupant_count"] for z in zones.values())
-        history_rows = datastore.history()
         interval_min = metrics.interval_minutes(history_rows) if history_rows else metrics.DEFAULT_INTERVAL_MINUTES
-        return {
+        payload = {
             "sim_datetime": latest["timestamp"],
             "outdoor_temp_c": latest["outdoor_temp_c"],
             "zones": zones,
@@ -94,6 +102,7 @@ def build_server(
             },
             "awaiting_decision": handshake.awaiting_decision,
         }
+        return injector.maybe_malform(payload, stamp) if faulty else payload
 
     @mcp.tool()
     def get_recent_history(hours: Annotated[int, Field(ge=1, le=24)] = 24, raw: bool = False) -> dict:
@@ -201,6 +210,10 @@ def build_server(
         Always pass `reasoning`: one or two sentences, stored verbatim in
         the decision log.
         """
+        if injector is not None:
+            refused = _inject_write_fault(datastore, handshake, injector)
+            if refused is not None:
+                return refused
         pending = handshake.submit_decision(heating_c, cooling_c, reasoning=reasoning or None)
         if pending is None:
             return {
@@ -245,6 +258,30 @@ def build_server(
     return mcp
 
 
+def _inject_write_fault(datastore, handshake, injector) -> dict | None:
+    """Drop or delay a write made while a decision is awaited. Returns the
+    refusal to send back, or None to let the write through."""
+    before = handshake.pending_snapshot()
+    if before is None:
+        return None
+    latest = datastore.latest()
+    stamp = latest["timestamp"] if latest else None
+    timeouts = handshake.timeout_count
+    started = time.monotonic()
+    if injector.before_write(stamp):
+        # Hold the call until the deadline has fired, so the runner does not
+        # decide again at the same sim time.
+        while handshake.timeout_count == timeouts and time.monotonic() - started < handshake.timeout_s + 5:
+            time.sleep(0.05)
+        injector.log("timeout", stamp, time.monotonic() - started)
+        return {"accepted": False, "reason": "timeout"}
+    now = handshake.pending_snapshot()
+    if now is None or now.get("timestamp") != before.get("timestamp"):
+        # The deadline passed during the wait; do not hand this write to a later decision.
+        return {"accepted": False, "reason": "late"}
+    return None
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--idf", default=str(DEFAULT_IDF))
@@ -259,7 +296,21 @@ def main(argv=None) -> int:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--no-guardrail", action="store_true", help="Write requests unclamped; log the rules that would fire.")
     parser.add_argument("--no-fallback", action="store_true", help="On a missed deadline keep the last setpoints.")
+    parser.add_argument("--fault-latency-s", type=float, default=0.0, help="Wait this long before accepting each write.")
+    parser.add_argument("--fault-timeout-p", type=float, default=0.0, help="Probability that a write is dropped.")
+    parser.add_argument("--fault-malformed-p", type=float, default=0.0, help="Probability that a state read lacks its main fields.")
+    parser.add_argument("--fault-stale-p", type=float, default=0.0, help="Probability that a state read shows older sensor values.")
+    parser.add_argument("--fault-seed", type=int, default=None, help="Seed for the fault draws (default --seed).")
     args = parser.parse_args(argv)
+
+    fault_config = FaultConfig(
+        latency_s=args.fault_latency_s,
+        timeout_p=args.fault_timeout_p,
+        malformed_p=args.fault_malformed_p,
+        stale_p=args.fault_stale_p,
+        seed=args.seed if args.fault_seed is None else args.fault_seed,
+    )
+    injector = FaultInjector(fault_config, args.output_dir) if fault_config.active() else None
 
     datastore = SharedState()
     handshake = DecisionHandshake(timeout_s=args.timeout_s)
@@ -306,7 +357,7 @@ def main(argv=None) -> int:
     runner.start()
 
     mcp = build_server(
-        datastore, handshake, args.decision_interval_minutes, peak_demand_kw_threshold, limits, comfort_bands
+        datastore, handshake, args.decision_interval_minutes, peak_demand_kw_threshold, limits, comfort_bands, injector
     )
     try:
         mcp.run(transport="stdio")
