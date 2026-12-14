@@ -341,6 +341,7 @@ def is_autonomous(entry: dict | None, event: dict | None, shadow: bool = False) 
     return not rules
 
 
+FAULT_KINDS = ("timeout", "latency", "malformed", "stale")
 OUTCOMES = ("autonomous", "repaired", "guardrail_modified", "fallback")
 
 
@@ -538,7 +539,12 @@ def decision_metrics(run_dir, interval_min: float, window_start=None, window_day
     l3 = sum(1 for d in entries if d.get("decision_source") == "deadline_fallback")
     switched = sum(1 for e in events if e.get("source") == "structured-after-native-failure")
 
+    faults = [f for f in _read_jsonl(run_dir / "faults.jsonl") if _in_window(f["sim_datetime"], window)]
+    injected = {}
+    for f in faults:
+        injected[f["sim_datetime"]] = injected.get(f["sim_datetime"], 0.0) + f["injected_s"]
     warm = [e["latency_s"] for e in events[1:] if e.get("llm_calls", 0) > 0]
+    warm_net = [e["latency_s"] - injected.get(e["sim_datetime"], 0.0) for e in events[1:] if e.get("llm_calls", 0) > 0]
     calls = [c for e in events for c in e.get("calls") or []]
     warm_calls = calls[1:]
     prompt_tokens = [e["usage"]["prompt_eval_count"] for e in called]
@@ -574,6 +580,8 @@ def decision_metrics(run_dir, interval_min: float, window_start=None, window_day
         "latency_p50_s": percentile(warm, 50),
         "latency_p95_s": percentile(warm, 95),
         "latency_p99_s": percentile(warm, 99),
+        "latency_net_p50_s": percentile(warm_net, 50),
+        "latency_net_p95_s": percentile(warm_net, 95),
         "call_latency_cold_s": calls[0]["latency_s"] if calls else float("nan"),
         "call_latency_p50_s": percentile([c["latency_s"] for c in warm_calls], 50),
         "call_latency_p95_s": percentile([c["latency_s"] for c in warm_calls], 95),
@@ -586,7 +594,9 @@ def decision_metrics(run_dir, interval_min: float, window_start=None, window_day
         "completion_tokens_mean": sum(out_tokens) / len(out_tokens) if out_tokens else float("nan"),
         "ctx_overflow_decisions": sum(1 for e in events if e.get("ctx_overflow")),
         "failures_per_1000": {k: 1000.0 * v / n if n else 0.0 for k, v in taxonomy.items()},
-        "fault_events": len(_read_jsonl(run_dir / "faults.jsonl")),
+        "fault_events": len(faults),
+        "fault_counts": {k: sum(1 for f in faults if f["kind"] == k) for k in FAULT_KINDS},
+        "injected_s_total": sum(f["injected_s"] for f in faults),
     }
     if shadow_arm:
         shadow = [d for d, _ in sourced if d.get("shadow_rule_ids")]

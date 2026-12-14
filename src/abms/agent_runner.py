@@ -189,6 +189,19 @@ async def run_native_decision(
     raise NativeToolCallError("round_cap", f"round cap ({max_rounds}) reached without set_zone_setpoints")
 
 
+FAULT_FLAGS = {
+    "latency_s": "--fault-latency-s",
+    "timeout_p": "--fault-timeout-p",
+    "malformed_p": "--fault-malformed-p",
+    "stale_p": "--fault-stale-p",
+    "seed": "--fault-seed",
+}
+
+
+def fault_args(faults: dict | None) -> list:
+    return [x for key, flag in FAULT_FLAGS.items() if (faults or {}).get(key) is not None for x in (flag, str(faults[key]))]
+
+
 def expected_decision_count(period_days: float, decision_interval_minutes: int) -> int:
     return math.ceil(period_days * 24 * 60 / decision_interval_minutes)
 
@@ -260,6 +273,7 @@ async def run_agent_session(
     warmup: bool = True,
     no_guardrail: bool = False,
     no_fallback: bool = False,
+    faults: dict | None = None,
 ) -> dict:
     """Run one AI-controlled simulation to completion.
 
@@ -307,6 +321,7 @@ async def run_agent_session(
             str(seed),
             *(["--no-guardrail"] if no_guardrail else []),
             *(["--no-fallback"] if no_fallback else []),
+            *fault_args(faults),
         ],
         env={**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")},
     )
@@ -334,6 +349,7 @@ async def run_agent_session(
         warmup_s=warmup_s,
         no_guardrail=no_guardrail,
         no_fallback=no_fallback,
+        faults=faults or None,
         encoding=getattr(llm_agent, "encoding", None),
         precision=getattr(llm_agent, "precision", None),
         num_ctx=getattr(llm_agent, "num_ctx", None),
@@ -608,6 +624,11 @@ def main(argv=None) -> int:
     parser.add_argument("--precision", type=int, default=None, help="Round floats in the prompt to this many decimals.")
     parser.add_argument("--num-ctx", type=int, default=None, help="Overrides llm_agent.num_ctx.")
     parser.add_argument("--no-warmup", action="store_true", help="Skip the throwaway model-load call before the run.")
+    parser.add_argument("--fault-latency-s", type=float, default=None, help="Server waits this long before accepting each write.")
+    parser.add_argument("--fault-timeout-p", type=float, default=None, help="Probability that the server drops a write.")
+    parser.add_argument("--fault-malformed-p", type=float, default=None, help="Probability that a state read lacks its main fields.")
+    parser.add_argument("--fault-stale-p", type=float, default=None, help="Probability that a state read shows older sensor values.")
+    parser.add_argument("--fault-seed", type=int, default=None, help="Seed for the fault draws (default --seed).")
     args = parser.parse_args(argv)
     if args.fake_llm and args.mode == "native":
         parser.error("--fake-llm only supports structured mode")
@@ -643,6 +664,7 @@ def main(argv=None) -> int:
             warmup=not args.no_warmup,
             no_guardrail=args.no_guardrail,
             no_fallback=args.no_fallback,
+            faults={k: getattr(args, f"fault_{k}") for k in FAULT_FLAGS if getattr(args, f"fault_{k}") is not None},
         )
     )
     print(json.dumps(report, indent=2))
