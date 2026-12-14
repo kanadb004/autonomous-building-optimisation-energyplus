@@ -154,3 +154,44 @@ def test_latency_above_the_deadline_gives_late_writes(tmp_path):
     assert d["injected_s_total"] == pytest.approx(10.0 * d["late_submits"])
     assert d["latency_net_p50_s"] < d["latency_p50_s"] - 8.0
     assert finite(summary)
+
+
+def _fake_run(out: Path, days: int, tmp_path: Path) -> None:
+    eplus = os.environ["EPLUS_PATH"]
+    env = {**os.environ, "ENERGYPLUS_DIR": eplus, "PYTHONPATH": f"{REPO_ROOT / 'src'}:{eplus}"}
+    cmd = [
+        sys.executable, "-m", "abms.agent_runner", "--plant", "sinergym", "--climate", "mixed",
+        "--season", "winter", "--seed", "0", "--period-days", str(days), "--fake-llm",
+        "--output-dir", str(out), "--timeout-s", "30",
+    ]
+    subprocess.run(cmd, env=env, cwd=tmp_path, check=True, timeout=1800)
+
+
+@pytest.mark.energyplus
+def test_short_window_is_a_prefix_of_the_long_one(tmp_path):
+    """A 3-day run and a 7-day run from the same start give the same prompts and
+    the same telemetry over the first 3 days."""
+    if not os.environ.get("EPLUS_PATH"):
+        pytest.skip("EPLUS_PATH not set")
+    short, long_ = tmp_path / "short", tmp_path / "long"
+    _fake_run(short, 3, tmp_path)
+    _fake_run(long_, 7, tmp_path)
+
+    def prompts(run):
+        return gzip.open(run / "prompts.jsonl.gz", "rt").read().splitlines()[:72]
+
+    assert len(prompts(short)) == 72
+    assert prompts(short) == prompts(long_)
+
+    def window_rows(run):
+        lines = (run / "telemetry.csv").read_text().splitlines()
+        header, rows = lines[0], lines[1:]
+        end = "1991-01-17T00:00:00"
+        keep = [r for r in rows if r.split(",")[0] <= end]
+        # run_id differs between runs by design; compare every other column
+        cols = header.split(",")
+        skip = cols.index("run_id")
+        return [[c for i, c in enumerate(r.split(",")) if i != skip] for r in keep]
+
+    a, b = window_rows(short), window_rows(long_)
+    assert len(a) > 200 and a == b

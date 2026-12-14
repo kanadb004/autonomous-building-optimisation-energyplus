@@ -282,10 +282,20 @@ class LLMAgent:
                 messages.append({"role": "user", "content": REPAIR_PROMPT_TEMPLATE.format(error=e)})
         raise last_error
 
+    def unload(self) -> None:
+        """Drop the model from memory so Ollama's prompt cache starts empty.
+        A failure is not fatal."""
+        try:
+            self._client.generate(model=self.model, keep_alive=0)
+        except Exception as e:
+            print(f"[llm_agent] unload failed: {e}", flush=True)
+
     def warmup(self) -> float:
-        """One throwaway completion so the model is loaded (and kept loaded)
-        before the first decision. Returns its wall time; a failure is not
-        fatal, the decisions fall back as usual."""
+        """Unload, then one throwaway completion so the model is loaded (and
+        kept loaded) before the first decision, with no cache carried over from
+        an earlier run. Returns the wall time; a failure is not fatal, the
+        decisions fall back as usual."""
+        self.unload()
         started = time.monotonic()
         try:
             self._client.chat(
@@ -342,6 +352,9 @@ class FakeLLMAgent:
     temperature = 0.0
     num_ctx = 8192
     system_prompt = ""
+
+    def unload(self) -> None:
+        pass
 
     def warmup(self) -> float:
         return 0.0

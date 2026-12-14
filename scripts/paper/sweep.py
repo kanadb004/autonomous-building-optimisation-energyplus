@@ -1,12 +1,12 @@
 """Run the experiment matrix in config/experiments.yaml, one resumable cell at a time.
 
 Usage: ENERGYPLUS_DIR=$EPLUS_PATH PYTHONPATH=src:$EPLUS_PATH \
-       python scripts/paper/sweep.py --tier A --platform mac [--study S1] [--shard 0/2]
-       python scripts/paper/sweep.py --dry-run --tier A
-       python scripts/paper/sweep.py --quick --fake-llm --study S0
+       python scripts/paper/sweep.py --scope core --platform mac [--study benchmark] [--shard 0/2]
+       python scripts/paper/sweep.py --dry-run --scope core
+       python scripts/paper/sweep.py --quick --fake-llm --study baselines
 
 A cell is done when its summary.json exists. A failed cell gets error.txt and is
-retried on the next invocation. Tier B is the whole matrix, tier A included.
+retried on the next invocation. The full scope is the whole matrix, core included.
 """
 
 import argparse
@@ -41,7 +41,7 @@ KEEP = {
 }
 RUNS_COLUMNS = ["cell_id", "study", "model_or_controller", "decisions", "wall_s", "s_per_decision", "platform"]
 QUICK_DAYS = 2
-# Controllers whose code arrives in P7: expanded and counted, not run.
+# Controllers not implemented yet: expanded and counted, not run.
 PENDING = {"tuned_rbc", "ppo", "sac"}
 CONTROLLERS = {
     "rbc5zone": RBC5ZoneController,
@@ -74,8 +74,8 @@ def load_matrix(path=MATRIX_PATH) -> dict:
     return yaml.safe_load(Path(path).read_text())
 
 
-def expand(matrix: dict, tier: str = "A", studies=None, platform=None, shard=None) -> list:
-    """Cells of the chosen tier (B includes A), sorted by id, filtered, then
+def expand(matrix: dict, scope: str = "core", studies=None, platform=None, shard=None) -> list:
+    """Cells of the chosen scope (full includes core), sorted by id, filtered, then
     one shard i/n of what is left."""
     on_colab = {m for m in matrix["platforms"]["colab"]}
     cells = {}
@@ -83,7 +83,7 @@ def expand(matrix: dict, tier: str = "A", studies=None, platform=None, shard=Non
         if studies and name not in studies:
             continue
         def pick(d):
-            return (d.get("B") or d.get("A")) if tier == "B" else d.get("A")
+            return (d.get("full") or d.get("core")) if scope == "full" else d.get("core")
 
         seeds = pick(st["seeds"])
         if not seeds:
@@ -111,9 +111,18 @@ def expand(matrix: dict, tier: str = "A", studies=None, platform=None, shard=Non
     return chosen
 
 
+def injected_wait_s(cell: Cell, matrix: dict) -> float:
+    """Seconds the fault injection adds: a latency wait per decision, a full
+    deadline per dropped decision."""
+    deadline = matrix["s4_deadline_s"] or matrix["planning"]["unset_deadline_s"]
+    n = cell.days * 24
+    latency = min(float(cell.flags.get("fault-latency-s", 0)), deadline)
+    return n * latency + n * float(cell.flags.get("fault-timeout-p", 0)) * deadline
+
+
 def estimate_hours(cells: list, matrix: dict, runs_csv: Path) -> float:
-    """sum(decisions x s per decision) + per-run overhead, from measured runs
-    where runs.csv has them (same model, same raw-or-not), else planning figures."""
+    """sum(decisions x s per decision) + injected waits + per-run overhead.
+    Measured rates in runs.csv (same model, raw or not) override the planning ones."""
     plan = matrix["planning"]
     seen = {}
     if runs_csv.exists():
@@ -125,9 +134,14 @@ def estimate_hours(cells: list, matrix: dict, runs_csv: Path) -> float:
             total += plan["non_llm_run_s"]
             continue
         raw = c.arm.startswith("raw")
-        rate = statistics.median(seen[(c.subject, raw)]) if (c.subject, raw) in seen else (
-            plan["raw_s_per_decision"] if raw else plan["s_per_decision"][c.platform] * (plan["native_calls"] if c.flags.get("mode") == "native" else 1))
-        total += c.days * 24 * rate + plan["sim_overhead_s"]
+        if (c.subject, raw) in seen:
+            rate = statistics.median(seen[(c.subject, raw)])
+        elif raw:
+            rate = plan["raw_s_per_decision"]
+        else:
+            rate = plan["mac_s_per_decision"].get(c.subject, plan["colab_s_per_decision"]) if c.platform == "mac" else plan["colab_s_per_decision"]
+            rate *= plan["native_calls"] if c.flags.get("mode") == "native" else 1
+        total += c.days * 24 * rate + injected_wait_s(c, matrix) + plan["sim_overhead_s"]
     return total / 3600
 
 
@@ -242,7 +256,7 @@ def append_run(runs_csv: Path, cell: Cell, summary: dict, wall_s: float) -> None
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--study", action="append", help="repeatable; default all")
-    p.add_argument("--tier", choices=["A", "B"], default="A", help="B is the whole matrix, A included")
+    p.add_argument("--scope", choices=["core", "full"], default="core", help="full is the whole matrix, core included")
     p.add_argument("--platform", choices=["mac", "colab"])
     p.add_argument("--shard", help="i/n: this process runs every n-th cell from i")
     p.add_argument("--quick", action="store_true", help=f"{QUICK_DAYS}-day windows, written under <out>/quick")
@@ -255,7 +269,7 @@ def main(argv=None) -> int:
         p.error("--fake-llm writes fake results and needs --quick")
     shard = tuple(int(x) for x in args.shard.split("/")) if args.shard else None
     matrix = load_matrix(args.matrix)
-    cells = expand(matrix, args.tier, args.study, args.platform, shard)
+    cells = expand(matrix, args.scope, args.study, args.platform, shard)
     if args.quick:
         cells = [Cell(**{**asdict(c), "days": QUICK_DAYS}) for c in cells]
     out = Path(args.out)
@@ -267,13 +281,16 @@ def main(argv=None) -> int:
             mine = [c for c in cells if c.study == study]
             print(f"{study}: {len(mine)} runs, {sum(c.days * 24 for c in mine if c.kind == 'llm')} LLM decisions, "
                   f"{estimate_hours(mine, matrix, runs_csv):.1f} h")
+        for where in ("mac", "colab"):
+            mine = [c for c in cells if c.platform == where]
+            print(f"{where}: {len(mine)} runs, {estimate_hours(mine, matrix, runs_csv):.1f} h")
         print(f"total: {len(cells)} runs, {estimate_hours(cells, matrix, runs_csv):.1f} h")
         return 0
     git = git_state()
     if git["dirty"] and not args.quick:
         p.error("the working tree is dirty; commit first (--quick may run dirty)")
     if not args.fake_llm and any(c.deadline for c in cells) and matrix["s4_deadline_s"] is None:
-        p.error("s4_deadline_s is not set in the matrix; P8 measures it before any S4 cell runs")
+        p.error("s4_deadline_s is not set in the matrix; measure it from pilot runs before any faults cell runs")
     todo = [c for c in cells if not (root / c.cell_id / "summary.json").exists()]
     versions = tool_versions({c.subject for c in todo if c.kind == "llm"}) if todo and not args.fake_llm else {}
     done = failed = pending = 0
@@ -296,7 +313,7 @@ def main(argv=None) -> int:
             (cell_dir / "error.txt").write_text(traceback.format_exc())
             failed += 1
             print(f"  failed, see {cell_dir / 'error.txt'}", flush=True)
-    print(f"done {done}, already done {len(cells) - len(todo)}, failed {failed}, pending P7 controllers {pending}")
+    print(f"done {done}, already done {len(cells) - len(todo)}, failed {failed}, controllers not implemented {pending}")
     return 1 if failed else 0
 
 

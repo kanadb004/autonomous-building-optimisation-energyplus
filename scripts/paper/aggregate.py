@@ -2,9 +2,14 @@
 
 Usage: python scripts/paper/aggregate.py [--root results/paper] [--quick] [--out FILE] [--allow-fake]
 
-Fails on duplicate cell ids, on mixed git SHAs inside one study, on a summary
-without a manifest, and on any run made with the fake model (unless --allow-fake,
-which the quick end-to-end test uses).
+Fails on duplicate cell ids, on mixed git SHAs inside one study (unless each extra
+SHA is listed in accepted_shas in config/experiments.yaml), on a summary without a
+manifest, and on any run made with the fake model (unless --allow-fake, which the
+quick end-to-end test uses).
+
+The default-prompt reference for the encoding and faults studies is not run again:
+it is derived from the benchmark's qwen3:4b mixed runs over their first 3 days and
+marked derived.
 """
 
 import argparse
@@ -14,6 +19,14 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT / "src"))
+
+import yaml  # noqa: E402
+
+from abms import config, metrics  # noqa: E402
+
+REFERENCE_DAYS = 3
+REFERENCE_STUDIES = ("encoding", "faults")
 CELL_KEYS = ("cell_id", "study", "plant", "climate", "season", "arm", "subject", "seed", "days", "platform")
 META_KEYS = ("git_sha", "dirty", "host_class", "started", "ended", "wall_s", "python", "energyplus", "sinergym", "ollama")
 
@@ -32,8 +45,29 @@ def flatten(obj, prefix="") -> dict:
     return flat
 
 
-def collect(root: Path, allow_fake: bool = False) -> list:
-    rows, seen, shas = [], {}, {}
+def accepted_shas(path=REPO_ROOT / "config" / "experiments.yaml") -> set:
+    return {e["sha"] for e in (yaml.safe_load(Path(path).read_text()).get("accepted_shas") or [])}
+
+
+def reference_rows(row: dict, run_dir: Path) -> list:
+    """The default-prompt cell for the encoding and faults studies, from a
+    benchmark run summarised over its first REFERENCE_DAYS days."""
+    paper = config.load()["paper"]
+    summary = metrics.paper_summary(
+        run_dir, paper["comfort_bands"], paper["peak_demand_kw_threshold_by_climate"][row["climate"]], window_days=REFERENCE_DAYS
+    )
+    out = []
+    for study in REFERENCE_STUDIES:
+        ref = {**row, "study": study, "arm": "default_reference", "days": REFERENCE_DAYS, "derived": True, "derived_from": row["cell_id"]}
+        ref["cell_id"] = f"{study}/{row['cell_id'].split('/', 1)[1].replace('/full/', '/default_reference/')}"
+        ref.update(flatten(summary))
+        out.append(ref)
+    return out
+
+
+def collect(root: Path, allow_fake: bool = False, accepted=None) -> list:
+    accepted = accepted_shas() if accepted is None else accepted
+    rows, seen, shas, dirs = [], {}, {}, {}
     for summary_path in sorted(root.rglob("summary.json")):
         rel = summary_path.relative_to(root)
         if rel.parts[0] == "quick" and root.name != "quick":
@@ -53,10 +87,17 @@ def collect(root: Path, allow_fake: bool = False) -> list:
         shas.setdefault(row["study"], {}).setdefault(manifest["git_sha"], []).append(row["cell_id"])
         row.update({k: manifest.get(k) for k in META_KEYS})
         row.update(flatten(summary))
+        row["derived"] = False
         rows.append(row)
+        dirs[row["cell_id"]] = summary_path.parent
     for study, by_sha in shas.items():
-        if len(by_sha) > 1:
-            raise SystemExit(f"{study}: runs from {len(by_sha)} git SHAs ({', '.join(s[:8] for s in by_sha)}); re-run or split the study")
+        main = max(by_sha, key=lambda sha: len(by_sha[sha]))
+        unlisted = [sha for sha in by_sha if sha != main and sha not in accepted]
+        if unlisted:
+            raise SystemExit(f"{study}: runs from git SHAs {', '.join(x[:8] for x in unlisted)} besides {main[:8]} "
+                             "that are not in accepted_shas; re-run those cells or list the SHA with its tag")
+    for row in [r for r in rows if r["study"] == "benchmark" and r["subject"] == "qwen3:4b" and r["climate"] == "mixed" and r["arm"] == "full"]:
+        rows.extend(reference_rows(row, dirs[row["cell_id"]]))
     return rows
 
 
