@@ -84,10 +84,34 @@ def test_cell_id_shape():
     assert ":" not in c.cell_id
 
 
-def test_pending_controllers_are_expanded_but_not_runnable():
+def test_every_baseline_arm_can_be_built(tmp_path, monkeypatch):
     _, cells = counts(studies=["baselines"])
-    assert {c.subject for c in cells if c.subject in sweep.PENDING} == {"tuned_rbc", "ppo", "sac"}
-    assert set(sweep.CONTROLLERS) == {"rbc5zone", "rulebased", "greedy"}
+    assert not hasattr(sweep, "PENDING")
+    assert {c.subject for c in cells} == {"rbc5zone", "rulebased", "tuned_rbc", "greedy", "ppo", "sac"}
+    tuned = next(c for c in cells if c.subject == "tuned_rbc" and c.climate == "mixed" and c.season == "summer")
+    ctrl = sweep.build_controller(tuned)
+    assert ctrl.decide({"occupied": True}) == (ctrl.occupied_heat_c, ctrl.occupied_cool_c)
+    expected = sweep.yaml.safe_load(sweep.TUNED_RBC_PATH.read_text())["params"]["mixed"]["summer"]["setpoints"]
+    assert ctrl.unoccupied_cool_c == expected["unoccupied_cool_c"]
+    rl_cell = next(c for c in cells if c.subject == "sac" and c.climate == "cool")
+    assert sweep.policy_path(rl_cell).parts[-3:] == ("rl", "sac_cool", "model.zip")
+    monkeypatch.setattr(sweep, "RL_DIR", tmp_path)
+    with pytest.raises(FileNotFoundError, match="no trained policy"):
+        sweep.build_controller(rl_cell)
+
+
+def test_tuned_file_covers_every_climate_and_season_inside_the_limits():
+    from abms import guardrails
+
+    tuned = sweep.yaml.safe_load(sweep.TUNED_RBC_PATH.read_text())["params"]
+    lim = guardrails.SINERGYM_5ZONE_LIMITS
+    assert set(tuned) == {"hot", "mixed", "cool"}
+    for by_season in tuned.values():
+        assert set(by_season) == {"winter", "summer"}
+        for e in by_season.values():
+            sp = e["setpoints"]
+            assert e["source"] in ("search", "rbc5zone") and set(sp) == {"occupied_heat_c", "occupied_cool_c", "unoccupied_heat_c", "unoccupied_cool_c"}
+            assert lim.heating_min_c <= sp["occupied_heat_c"] <= sp["unoccupied_cool_c"] <= lim.cooling_max_c
 
 
 def test_estimate_prefers_measured_rates(tmp_path):
