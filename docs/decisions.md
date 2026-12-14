@@ -769,3 +769,72 @@ These are single-seed, one-day checks of the plumbing, not comparisons.
   `run_plant_week.py` (the greedy hook) existed only on one machine. The
   pattern is now anchored and the three scripts are committed; any later
   script there is tracked as usual.
+
+## Server-side fault injection
+
+Faults are injected in the MCP server, so they do not depend on the model and
+are the same for every arm. A seeded `FaultInjector` (`abms/faults.py`) has one
+random stream per fault type (`"<seed>:<kind>"`), so a retried read does not
+shift the write draws. Server and runner flags: `--fault-latency-s`,
+`--fault-timeout-p`, `--fault-malformed-p`, `--fault-stale-p`, `--fault-seed`
+(default `--seed`). The deadline is the existing `--timeout-s`. The settings are
+written to `run_config.json` as `faults`.
+
+- **Only reads and writes made while a decision is awaited are faulted.** The
+  runner polls the state between decisions; faulting those would make the
+  count depend on polling speed. The model warm-up happens before the server
+  starts, so faults begin at the first decision.
+- **Timeout.** A dropped write returns `{"accepted": false, "reason":
+  "timeout"}` without submitting, but only after the call has been held until
+  the handshake deadline fired. Returning at once let the runner decide again at
+  the same sim time. Logged with the wait as `injected_s`.
+- **Latency.** The write sleeps `latency_s`, then goes through if its decision
+  is still the pending one. If the deadline passed meanwhile, the write is
+  refused as `late` and not handed to the next decision.
+- **Malformed.** The state payload lacks `zones` and `current_power`.
+- **Stale.** The sensor fields of the state (temperatures, outdoor, setpoints,
+  power) come from the record 2 h earlier; `sim_datetime` and
+  `awaiting_decision` stay current. Without 2 h of history the read is
+  unchanged and not logged.
+- **Co-simulation.** Sim time is frozen while the server waits, so injected
+  latency changes nothing in the plant. It matters only through the deadline.
+- **Logs.** `faults.jsonl` lines: `sim_datetime`, `kind`, `injected_s`. Metrics
+  cut them to the window like the other logs. New keys: `fault_counts`,
+  `injected_s_total`, `latency_net_p50_s` and `latency_net_p95_s` (per-decision
+  latency minus the injected wait; per-call Ollama latency is unaffected).
+
+**Observed, one day, mixed winter, seed 0, qwen2.5:3b-instruct, 90 s request
+timeout and 120 s deadline** (24 decisions in the window; single runs, to show
+where each fault lands, not to compare):
+
+| Fault | Injected in window | Layer that absorbed it | Outcome shares (auto / repaired / guardrail / fallback) | Wall time |
+|---|---|---|---|---|
+| malformed read, p 0.5 | 18 | runner re-read; 6 decisions needed both reads, the runner polled again | 87.5 / 0 / 12.5 / 0 | 469 s |
+| stale read, p 0.5 | 13 | none (the model acts on old data) | 75.0 / 0 / 25.0 / 0 | 492 s |
+| dropped write, p 0.15 | 3 | handshake deadline (`deadline_fallback`, 3 late writes) | 66.7 / 0 / 20.8 / 12.5 | 777 s |
+| write latency 30 s | 24 | none: below the deadline | 87.5 / 0 / 12.5 / 0 | 1,038 s |
+
+- **Malformed reads never reach `skipped-read-failure`.** That source comes
+  only from the goals and history reads, which are not faulted. A state read
+  that fails twice makes the runner poll again, so the decision is delayed, not
+  lost. A state fault becomes a fallback only if repeated failures outlast the
+  deadline. Faulting the other two reads is a possible extension, not done.
+- **Stale reads leave the outcome shares alone**, as expected; they show in the
+  energy and comfort figures. The malformed run absorbed every fault and gave
+  the same actions as the latency run (139.93 kWh, 9.14 K h), so it serves as
+  the fault-free reference: with stale reads the day used 126.59 kWh (-9.5%)
+  and had 12.28 K h of discomfort. One seed, one day.
+- **Dropped writes** cost 302 s of injected wait in total (about 100 s each: the
+  deadline minus the reads and model time already spent). Per-decision p95
+  was 119.5 s raw; net of the wait the p50 is 18.6 s.
+- **Latency below the deadline changes no outcome.** Per-decision p50 36.7 s
+  raw, 6.7 s net. Per-call model time in that run was 5-7 s against 12-18 s in
+  the other runs, with identical outputs; the cause is not known.
+- **Latency above the deadline** (fake model, deadline 2 s, latency 2.5 s, test
+  only): every decision falls back. While the runner is stuck on a late write
+  the next deadline can expire unseen, so some decisions have no event at all
+  and `late_submits` plus `decisions_without_event` is 24. Both count as
+  `fallback`.
+- With `--no-fallback`, a dropped or late write holds the last setpoints, so the
+  contrast shows for timeouts, malformed reads that outlast the deadline and
+  above-deadline latency, not for latency below it.
