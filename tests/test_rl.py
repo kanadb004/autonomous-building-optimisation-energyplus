@@ -1,10 +1,12 @@
 """RL helpers on a stub env: features, the guardrailed action-repeat wrapper
 and the policy controller. No EnergyPlus, no training."""
 
-import gymnasium as gym
 import numpy as np
+import pytest
 
-from abms import guardrails, rl
+gym = pytest.importorskip("gymnasium")  # paper-only dependency, not in the CI image
+
+from abms import guardrails, rl  # noqa: E402
 from abms.telemetry import ZONE_NAMES
 
 LIMITS = guardrails.SINERGYM_5ZONE_LIMITS
@@ -102,8 +104,7 @@ def test_policy_controller_returns_two_floats():
 def test_saved_policy_loads_through_its_config(tmp_path):
     import json
 
-    from stable_baselines3 import PPO
-
+    PPO = pytest.importorskip("stable_baselines3").PPO
     env = rl.GuardrailActionWrapper(StubEnv())
     PPO("MlpPolicy", env, n_steps=16, batch_size=16, device="cpu", seed=1).learn(16)
     PPO("MlpPolicy", env, n_steps=16, batch_size=16, device="cpu", seed=1).save(str(tmp_path / "model"))
