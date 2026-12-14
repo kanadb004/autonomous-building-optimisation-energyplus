@@ -52,7 +52,9 @@ def test_one_day_fake_run(tmp_path):
     for name in ("telemetry.csv", "decisions.jsonl", "agent_events.jsonl", "prompts.jsonl.gz"):
         assert (out / name).stat().st_size > 0, name
 
-    events = [json.loads(line) for line in (out / "agent_events.jsonl").read_text().splitlines()]
+    records = [json.loads(line) for line in (out / "agent_events.jsonl").read_text().splitlines()]
+    events = [r for r in records if "event" not in r]
+    assert [r for r in records if "event" in r] == [{"event": "unload", "models": [], "failed": []}]
     decisions = [json.loads(line) for line in (out / "decisions.jsonl").read_text().splitlines()]
     assert all(set(e) == EVENT_KEYS for e in events)
     assert all(DECISION_KEYS <= set(d) for d in decisions)

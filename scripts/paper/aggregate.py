@@ -28,7 +28,8 @@ from abms import config, metrics  # noqa: E402
 REFERENCE_DAYS = 3
 REFERENCE_STUDIES = ("encoding", "faults")
 CELL_KEYS = ("cell_id", "study", "plant", "climate", "season", "arm", "subject", "seed", "days", "platform")
-META_KEYS = ("git_sha", "dirty", "host_class", "started", "ended", "wall_s", "python", "energyplus", "sinergym", "ollama")
+META_KEYS = ("git_sha", "dirty", "host_class", "started", "ended", "wall_s", "python", "energyplus", "sinergym", "ollama",
+             "prefill_tokens_per_s", "generation_tokens_per_s", "power_source", "low_power_mode")
 
 
 def flatten(obj, prefix="") -> dict:

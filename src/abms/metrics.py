@@ -491,6 +491,11 @@ def _read_jsonl(path: Path) -> list:
     return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
 
+def _or_none(x: float):
+    """NaN (nothing measured) as null."""
+    return None if x != x else x
+
+
 def _pct(n: int, d: int) -> float:
     return 100.0 * n / d if d else 0.0
 
@@ -509,7 +514,9 @@ def decision_metrics(run_dir, interval_min: float, window_start=None, window_day
     run_dir = Path(run_dir)
     window = resolve_window(run_dir, window_start, window_days)
     entries = [d for d in _read_jsonl(run_dir / "decisions.jsonl") if _in_window(d["timestamp"], window)]
-    events = [e for e in _read_jsonl(run_dir / "agent_events.jsonl") if _in_window(e["sim_datetime"], window)]
+    events = [
+        e for e in _read_jsonl(run_dir / "agent_events.jsonl") if "sim_datetime" in e and _in_window(e["sim_datetime"], window)
+    ]
     by_time = {e["sim_datetime"]: e for e in events}
     pairs = [(d, by_time.get(d["timestamp"])) for d in entries]
     n = len(entries)
@@ -587,6 +594,12 @@ def decision_metrics(run_dir, interval_min: float, window_start=None, window_day
         "call_latency_p95_s": percentile([c["latency_s"] for c in warm_calls], 95),
         "call_prompt_eval_p50_s": percentile([c["prompt_eval_duration"] / 1e9 for c in warm_calls], 50),
         "call_eval_p50_s": percentile([c["eval_duration"] / 1e9 for c in warm_calls], 50),
+        "prefill_tokens_per_s_p50": _or_none(percentile(
+            [c["prompt_eval_count"] / (c["prompt_eval_duration"] / 1e9) for c in warm_calls if c["prompt_eval_duration"] > 0], 50
+        )),
+        "generation_tokens_per_s_p50": _or_none(percentile(
+            [c["eval_count"] / (c["eval_duration"] / 1e9) for c in warm_calls if c.get("eval_duration", 0) > 0 and "eval_count" in c], 50
+        )),
         "calls_per_decision_mean": len(calls) / len(called) if called else float("nan"),
         "truncated_decisions": sum(1 for e in events if e.get("truncated")),
         "think_chars_total": sum(e.get("think_chars", 0) for e in events),
