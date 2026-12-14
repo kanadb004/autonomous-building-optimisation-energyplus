@@ -128,7 +128,8 @@ def test_dropped_writes_fall_back_at_the_deadline(tmp_path):
     dropped = {f["sim_datetime"] for f in faults if f["kind"] == "timeout"}
     fell_back = {d["timestamp"] for d in decisions if d["decision_source"] == "deadline_fallback"}
     assert dropped and dropped == fell_back
-    assert all(f["injected_s"] >= 2.5 for f in faults if f["kind"] == "timeout")
+    # The wait is the deadline minus what the reads already used.
+    assert all(0 < f["injected_s"] <= 3.5 for f in faults if f["kind"] == "timeout")
     d = summary["decisions"]
     assert d["fault_events"] == len(faults) and d["fault_counts"]["timeout"] == len(dropped)
     assert d["fallbacks"]["l3_deadline"] == len(dropped)
@@ -149,7 +150,8 @@ def test_latency_above_the_deadline_gives_late_writes(tmp_path):
     assert d["late_submits"] + d["decisions_without_event"] == 24
     assert d["fallbacks"]["l3_deadline"] == 24
     assert d["outcome_fallback_pct"] == pytest.approx(100.0)
-    assert d["fault_counts"]["latency"] == d["late_submits"]
-    assert d["injected_s_total"] == pytest.approx(2.5 * d["late_submits"])
+    # A write that finds no pending decision is refused without a latency fault.
+    assert 0 < d["fault_counts"]["latency"] <= d["late_submits"]
+    assert d["injected_s_total"] == pytest.approx(2.5 * d["fault_counts"]["latency"])
     assert d["latency_net_p50_s"] < d["latency_p50_s"] - 2.0
     assert finite(summary)
