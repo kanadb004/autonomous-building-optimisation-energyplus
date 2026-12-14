@@ -228,6 +228,9 @@ def run_cell(cell: Cell, cell_dir: Path, matrix: dict, fake: bool) -> dict:
     bands = paper["comfort_bands"]
     threshold = paper["peak_demand_kw_threshold_by_climate"].get(cell.climate, cfg["peak_demand_kw_threshold"])
     summary = metrics.paper_summary(cell_dir, bands, threshold)
+    expected = cell.days * 24
+    if (summary.get("n_decisions") or 0) < 0.9 * expected:
+        raise RuntimeError(f"run ended early: {summary.get('n_decisions')} of about {expected} decisions")
     return summary
 
 
