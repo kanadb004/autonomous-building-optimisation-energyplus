@@ -915,3 +915,87 @@ folders and `scripts/paper/aggregate.py` turns run folders into one CSV.
   aggregated row is finite. A first attempt without `EPLUS_PATH` in the
   environment ended after 120 s with 0 decisions and was still reported as done;
   a cell with far fewer decisions than its window now fails instead.
+
+## Baselines: tuned rule-based, PPO and SAC
+
+- **Tuned rule-based search.** 81 setpoint combinations (occupied heating
+  20/21/22, occupied cooling 23.5/24.5/25.5, unoccupied heating 15/17/18.3,
+  unoccupied cooling 27/28/29 C) per climate and season, run beside the default
+  rule-based controller on held-out windows (Feb 11-17 and Aug 11-17, seed 99; the
+  test windows and seeds are never used). The pick is the lowest energy among
+  combinations whose comfort Kelvin-hours do not exceed the default controller's;
+  if none qualify the default controller's own setpoints are used. 486 runs, about
+  11 min on 2 workers. Result in `config/tuned_rbc.yaml`:
+
+  | Climate | Winter | Summer (occ heat / occ cool / unocc heat / unocc cool) | Summer kWh (default) | Combos comfortable |
+  |---|---|---|---|---|
+  | hot | default setpoints (0/81) | 20 / 24.5 / 15 / 27 | 429.3 (396.6) | 18/81 |
+  | mixed | default setpoints (0/81) | 20 / 25.5 / 15 / 27 | 341.7 (392.8) | 54/81 |
+  | cool | default setpoints (0/81) | 20 / 24.5 / 15 / 29 | 159.8 (375.6) | 45/81 |
+
+  In winter no combination matches the default controller's comfort, so the tuned
+  arm equals the default one there. In hot summer the comfort constraint binds and
+  the tuned arm uses more energy than the default (429 vs 397 kWh on the tuning
+  window); that is the rule as written and is reported as is.
+- **RL training.** Stable-baselines3 2.9.2 with torch 2.15.0 (CPU, 2 threads),
+  MlpPolicy, library defaults, seed 100, one policy per algorithm and climate.
+  One agent step is one 60-minute decision held for four 15-minute plant steps,
+  rewards summed; an episode is the full year (8,760 agent steps). Budgets: SAC
+  300,000 agent steps, PPO 500,000. Observation is 9 features (hour sin/cos,
+  weekday, outdoor and mean zone temperature, occupied fraction, previous
+  setpoints, last interval kWh); the action is the two setpoints, scaled, passed
+  through the same guardrails as every other arm. The reward is the plant's
+  default linear reward (energy weight 0.5). Training episodes cover the whole
+  year, including the test-window days, under different stochastic weather.
+- **Timings.** SAC about 2,200 s per climate (136-138 agent steps/s), PPO 783-861 s
+  (581-638 agent steps/s); smoke runs of 5,000 steps gave 141 and 540 steps/s.
+  All six runs finished sequentially in 2 h 41 min after the search.
+- **Plateau check.** Relative change of mean episode reward between the episodes
+  covering the last 20% of steps and the 20% before. SAC: hot 1.7e-5, mixed
+  -0.0145, cool 0.0034. PPO: hot 0.034, mixed 0.070, cool 0.073.
+- **Gate verdicts (SAC vs default rule-based, test windows, seeds 0-2).** The
+  energy clause is met in every climate (hot 34.2%, mixed 51.9%, cool 76.7% lower)
+  but the comfort clause is not: Kelvin-hours are 8.2x, 12.4x and 5.7x the
+  default controller's, against a limit of 1.5x. The plateau clause (change under
+  2%) holds in all three, so the gate passes on that clause and no retune was
+  run. This is a literal pass and should not be read as learning: SAC's episode
+  reward is flat from the first episode (hot: -23.4M first, -23.0M last), and
+  both RL policies sit on the greedy arm's numbers. Their applied setpoints are
+  at the guardrail edge (occupied 20 / 26 C) in most decisions, which saves energy
+  and gives up comfort. PPO's numbers match SAC's (energy 33.7%, 51.4%, 76.5%
+  lower; Kelvin-hours 8.2x, 12.3x, 5.7x). The default reward at energy weight 0.5
+  evidently favours the saturated policy; changing the weight or the budget was
+  outside what was pre-registered and is left open.
+- **Baselines on the test windows.** 108 runs (6 arms x 3 climates x 2 seasons x
+  3 seeds), all done, none failed, all at SHA `9cb11a0`. Mean per run over all
+  climates and seasons (energy kWh / comfort Kelvin-hours, seed spread in
+  brackets for energy):
+
+  | Arm | kWh | std | K.h |
+  |---|---|---|---|
+  | default rule-based (RBC5Zone) | 404.1 | 103.4 | 33.5 |
+  | tuned rule-based | 361.4 | 148.1 | 33.2 |
+  | rule-based (guardrailed) | 306.3 | 122.1 | 83.0 |
+  | greedy | 186.8 | 97.6 | 253.0 |
+  | PPO | 189.5 | 99.6 | 250.8 |
+  | SAC | 188.0 | 98.8 | 250.7 |
+
+  (The std column is over all runs, so it mostly shows the climate and season
+  spread.) Per climate and season means are in `results/paper/baselines/results.csv`.
+- **Deviations and conservative choices.**
+  - `src/abms/rl.py` is 124 lines, over the 100-line aim.
+  - No season flag in the features, as specified.
+  - The tuning grid is the same for both seasons.
+  - The retune rule fixed in advance was: double the steps at the default
+    learning rate for the failing climate and algorithm, keep the retuned policy as
+    the one of record and report both verdicts. It was not needed.
+  - One test (`test_one_day_fake_run`) was extended for the new unload record in
+    the events file; its other assertions are unchanged.
+  - The RL tests and the policy part of the sweep build test skip when
+    gymnasium is missing, because CI installs only the base requirements.
+  - `aggregate.py` run on the default root stops at the tuning runs, which have
+    no manifest; the baselines table was aggregated with
+    `--root results/paper/baselines`. The tuning folder should move or be skipped
+    before a full-root aggregate.
+  - PR #44 was merged before its CI run had registered; the run on main then
+    failed on the missing gymnasium import and was fixed in #46.
