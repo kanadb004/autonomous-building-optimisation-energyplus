@@ -27,7 +27,7 @@ from abms import guardrails, metrics  # noqa: E402
 from abms.carbon import intensity_for_hour  # noqa: E402
 from abms.comfort import pmv_for_zone  # noqa: E402
 from abms.controllers.mcp_bridge import MCPBridgeController  # noqa: E402
-from abms.controllers.rulebased import RuleBasedController  # noqa: E402
+from abms.controllers.rulebased import HoldLastController, RuleBasedController  # noqa: E402
 from abms.datastore import SharedState  # noqa: E402
 from abms.decision_handshake import APPLIED_RESULT_TIMEOUT_S, DEFAULT_TIMEOUT_S, DecisionHandshake  # noqa: E402
 from abms.simulation import SimulationRunner  # noqa: E402
@@ -96,8 +96,9 @@ def build_server(
         }
 
     @mcp.tool()
-    def get_recent_history(hours: Annotated[int, Field(ge=1, le=24)] = 24) -> dict:
-        """Hourly history for the last `hours` sim-hours.
+    def get_recent_history(hours: Annotated[int, Field(ge=1, le=24)] = 24, raw: bool = False) -> dict:
+        """Hourly history for the last `hours` sim-hours, or with raw=true
+        the plant's own timestep rows for the same span.
 
         Per hour: mean zone temperature (C), mean outdoor temperature (C),
         HVAC electricity and gas (kWh), and whether the building was
@@ -105,6 +106,10 @@ def build_server(
         toward the comfort floor, before deciding.
         """
         rows = datastore.history()
+        if raw:
+            step = metrics.interval_minutes(rows) if rows else metrics.DEFAULT_INTERVAL_MINUTES
+            keep = rows[-max(int(hours * 60 / step), 1):]
+            return {"rows": [{k: v for k, v in r.items() if k not in ("run_id", "mode")} for r in keep]}
         buckets = defaultdict(list)
         for r in rows:
             buckets[r["timestamp"][:13]].append(r)  # "YYYY-MM-DDTHH"
@@ -252,11 +257,17 @@ def main(argv=None) -> int:
     parser.add_argument("--climate", choices=["hot", "mixed", "cool"], default="mixed")
     parser.add_argument("--season", choices=["winter", "summer"], default="winter")
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--no-guardrail", action="store_true", help="Write requests unclamped; log the rules that would fire.")
+    parser.add_argument("--no-fallback", action="store_true", help="On a missed deadline keep the last setpoints.")
     args = parser.parse_args(argv)
 
     datastore = SharedState()
     handshake = DecisionHandshake(timeout_s=args.timeout_s)
-    controller = MCPBridgeController(handshake, fallback_controller=RuleBasedController())
+    controller = MCPBridgeController(
+        handshake,
+        fallback_controller=HoldLastController() if args.no_fallback else RuleBasedController(),
+        bypass_guardrails=args.no_guardrail,
+    )
 
     def on_decision(entry: dict) -> None:
         datastore.record_decision(entry)

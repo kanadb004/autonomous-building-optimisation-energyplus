@@ -17,6 +17,7 @@ import httpx
 import ollama
 
 from abms.controllers.rulebased import RuleBasedController
+from abms.encodings import encode
 from abms.decision_parsing import Decision, DecisionParseError, parse_decision
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -152,8 +153,15 @@ def render_feedback_block(previous_feedback: dict | None) -> str:
     )
 
 
-def build_user_prompt(state: dict, goals: dict, history: dict, previous_feedback: dict | None = None) -> str:
-    """Pack the three read-tool responses into one JSON blob for the
+def build_user_prompt(
+    state: dict,
+    goals: dict,
+    history: dict,
+    previous_feedback: dict | None = None,
+    encoding: str = "json_pretty",
+    precision: int | None = None,
+) -> str:
+    """Pack the three read-tool responses into one data block for the
     model, after the guardrail feedback block."""
     payload = {
         "current_state": state,
@@ -165,7 +173,7 @@ def build_user_prompt(state: dict, goals: dict, history: dict, previous_feedback
         f"{feedback_block}"
         "Decide the next heating and cooling setpoints (deg C) for this "
         "building, given the following data.\n\n"
-        f"{json.dumps(payload, indent=2)}\n\n"
+        f"{encode(payload, encoding, precision)}\n\n"
         'Respond with ONLY a JSON object: {"reasoning": "<1-2 sentence '
         'explanation>", "heating_c": <number>, "cooling_c": <number>}.'
     )
@@ -196,6 +204,8 @@ class LLMAgent:
         think: bool | None = None,
         sampling: dict | None = None,
         num_predict: int = NUM_PREDICT,
+        encoding: str = "json_pretty",
+        precision: int | None = None,
     ):
         self.model = model
         self.temperature = temperature
@@ -206,6 +216,8 @@ class LLMAgent:
         self.think = think
         self.sampling = dict(sampling or {})
         self.num_predict = num_predict
+        self.encoding = encoding
+        self.precision = precision
         self.last_usage: dict | None = None
         self.last_stats: dict = new_stats()
         self._client = ollama.Client(host=host, timeout=request_timeout_s)
@@ -249,7 +261,12 @@ class LLMAgent:
         """
         messages = [
             {"role": "system", "content": self._system_prompt},
-            {"role": "user", "content": build_user_prompt(state, goals, history, previous_feedback)},
+            {
+                "role": "user",
+                "content": build_user_prompt(
+                    state, goals, history, previous_feedback, self.encoding, self.precision
+                ),
+            },
         ]
         last_error = None
         self.last_stats = stats = new_stats()
@@ -329,13 +346,16 @@ class FakeLLMAgent:
     def warmup(self) -> float:
         return 0.0
 
-    def __init__(self):
+    def __init__(self, encoding: str = "json_pretty", precision: int | None = None):
+        self.encoding = encoding
+        self.precision = precision
         self.last_stats = new_stats()
         self._rules = RuleBasedController()
 
     def propose(self, state, goals, history, previous_feedback=None) -> Decision:
         heating_c, cooling_c = self._rules.decide(state)
-        messages = [{"role": "user", "content": build_user_prompt(state, goals, history, previous_feedback)}]
+        prompt = build_user_prompt(state, goals, history, previous_feedback, self.encoding, self.precision)
+        messages = [{"role": "user", "content": prompt}]
         reply = {"reasoning": "fake agent", "heating_c": heating_c, "cooling_c": cooling_c}
         fake = {"prompt_eval_count": 100, "eval_count": 20, "total_duration": 0, "load_duration": 0}
         self.last_stats = new_stats()

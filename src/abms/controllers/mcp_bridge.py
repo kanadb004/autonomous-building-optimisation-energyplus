@@ -12,9 +12,13 @@ class MCPBridgeController(Controller):
     name = "mcp_bridge"
     actuates = True
 
-    def __init__(self, handshake: DecisionHandshake, fallback_controller: Controller):
+    def __init__(
+        self, handshake: DecisionHandshake, fallback_controller: Controller, bypass_guardrails: bool = False
+    ):
         self.handshake = handshake
         self.fallback_controller = fallback_controller
+        # True writes the client's request as is (rules are only logged).
+        self.bypass_guardrails = bypass_guardrails
         # Read straight after decide() so the client's reasoning reaches
         # decisions.jsonl. None on the fallback path.
         self.last_reasoning = None
