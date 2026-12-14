@@ -907,3 +907,11 @@ folders and `scripts/paper/aggregate.py` turns run folders into one CSV.
   machine).
 - **Encoding study size.** Raw prompts run at precision 1 only, so the encoding
   study is 8 conditions (3,456 decisions), not 9.
+- **First real cell.** One 2-day cell (benchmark, qwen2.5:3b, mixed winter,
+  seed 0) went through `sweep.py` and `aggregate.py` on a clean tree: 48 decisions
+  in 1,333 s (27.6 s per decision including the plant and the 9.2 s unload plus
+  warm-up), the manifest holds the Ollama version (0.40.22) and the model
+  digest, the folder is pruned to the kept files, a re-run is a no-op and the
+  aggregated row is finite. A first attempt without `EPLUS_PATH` in the
+  environment ended after 120 s with 0 decisions and was still reported as done;
+  a cell with far fewer decisions than its window now fails instead.
