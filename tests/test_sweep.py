@@ -238,3 +238,49 @@ def test_quick_fake_sweep_then_aggregate_and_rerun_is_a_noop(tmp_path):
     refused = subprocess.run([sys.executable, str(REPO_ROOT / "scripts/paper/aggregate.py"), "--root", str(tmp_path), "--quick"],
                              env=env, capture_output=True, text=True)
     assert refused.returncode != 0 and "fake" in refused.stderr
+
+
+def test_throughput_and_power_state_are_null_not_errors(monkeypatch):
+    assert sweep.throughput({}) == {"prefill_tokens_per_s": None, "generation_tokens_per_s": None}
+    nan = float("nan")
+    assert sweep.throughput({"decisions": {"prefill_tokens_per_s_p50": nan}})["prefill_tokens_per_s"] is None
+    assert sweep.throughput({"decisions": {"prefill_tokens_per_s_p50": 160.5, "generation_tokens_per_s_p50": 30.0}}) == {
+        "prefill_tokens_per_s": 160.5, "generation_tokens_per_s": 30.0}
+
+    def boom(*a, **k):
+        raise FileNotFoundError("pmset")
+
+    monkeypatch.setattr(sweep.subprocess, "run", boom)
+    assert sweep.power_state() == {"power_source": None, "low_power_mode": None}
+
+
+def test_power_state_parses_pmset(monkeypatch):
+    out = {"batt": "Now drawing from 'AC Power'\n -InternalBattery-0 100%", "all": "System-wide power settings:\n lowpowermode         1\n sleep 1"}
+
+    def fake(cmd, **k):
+        class R:
+            stdout = out["batt"] if "batt" in cmd else out["all"]
+        return R
+
+    monkeypatch.setattr(sweep.subprocess, "run", fake)
+    assert sweep.power_state() == {"power_source": "ac", "low_power_mode": True}
+
+
+def test_manifest_carries_throughput_and_power(tmp_path):
+    cell = sweep.expand(sweep.load_matrix(), "core", ["baselines"])[0]
+    summary = {"decisions": {"prefill_tokens_per_s_p50": 160.0, "generation_tokens_per_s_p50": 25.0}}
+    sweep.finish_cell(cell, tmp_path, summary, "t0", 1.0, {"power_source": "ac", "low_power_mode": False}, {"git_sha": "x", "dirty": False})
+    m = json.loads((tmp_path / "manifest.json").read_text())
+    assert (m["prefill_tokens_per_s"], m["generation_tokens_per_s"], m["power_source"], m["low_power_mode"]) == (160.0, 25.0, "ac", False)
+
+
+def test_aggregate_row_carries_throughput_and_power(tmp_path):
+    cell = fake_cell(tmp_path, "benchmark", 0)
+    mpath = tmp_path / cell.cell_id / "manifest.json"
+    m = json.loads(mpath.read_text())
+    m.update(prefill_tokens_per_s=161.0, generation_tokens_per_s=22.0, power_source="ac", low_power_mode=False)
+    mpath.write_text(json.dumps(m))
+    (row,) = aggregate.collect(tmp_path, allow_fake=True)
+    assert (row["prefill_tokens_per_s"], row["power_source"], row["low_power_mode"]) == (161.0, "ac", False)
+    fake_cell(tmp_path, "benchmark", 1)
+    assert aggregate.collect(tmp_path, allow_fake=True)[1]["power_source"] is None

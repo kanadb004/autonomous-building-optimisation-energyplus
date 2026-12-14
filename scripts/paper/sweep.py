@@ -179,6 +179,34 @@ def tool_versions(models: set) -> dict:
     return out
 
 
+def power_state() -> dict:
+    """Power source and Low Power Mode from pmset; null where unavailable."""
+    out = {"power_source": None, "low_power_mode": None}
+    try:
+        batt = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True, timeout=5).stdout
+        if "'AC Power'" in batt:
+            out["power_source"] = "ac"
+        elif "'Battery Power'" in batt:
+            out["power_source"] = "battery"
+        for line in subprocess.run(["pmset", "-g"], capture_output=True, text=True, timeout=5).stdout.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[0] == "lowpowermode":
+                out["low_power_mode"] = parts[1] == "1"
+    except Exception:
+        pass
+    return out
+
+
+def throughput(summary: dict) -> dict:
+    """Median prefill and generation tokens/s of a cell; null when not measured."""
+    d = summary.get("decisions") or {}
+    out = {}
+    for key, name in (("prefill_tokens_per_s_p50", "prefill_tokens_per_s"), ("generation_tokens_per_s_p50", "generation_tokens_per_s")):
+        v = d.get(key)
+        out[name] = v if isinstance(v, (int, float)) and v == v else None
+    return out
+
+
 def host_class() -> str:
     return "mac" if host.system() == "Darwin" else "colab" if Path("/content").exists() else "linux"
 
@@ -238,7 +266,7 @@ def finish_cell(cell: Cell, cell_dir: Path, summary: dict, started: str, wall_s:
     """Manifest, prune, then summary.json last: its presence means the cell is done."""
     write_json_atomic(cell_dir / "manifest.json", {
         "cell": asdict(cell), "cell_id": cell.cell_id, "seed": cell.seed, **git, **versions,
-        "platform": cell.platform, "host_class": host_class(), "hostname": host.node(), "started": started,
+        **throughput(summary), "platform": cell.platform, "host_class": host_class(), "hostname": host.node(), "started": started,
         "ended": datetime.datetime.now().isoformat(timespec="seconds"), "wall_s": wall_s,
     })
     for path in cell_dir.iterdir():
@@ -309,10 +337,11 @@ def main(argv=None) -> int:
         cell_dir.mkdir(parents=True)
         print(f"[{n}/{len(todo)}] {cell.cell_id}", flush=True)
         started, t0 = datetime.datetime.now().isoformat(timespec="seconds"), time.monotonic()
+        power = power_state()
         try:
             summary = run_cell(cell, cell_dir, matrix, args.fake_llm)
             wall = time.monotonic() - t0
-            finish_cell(cell, cell_dir, summary, started, wall, versions, git)
+            finish_cell(cell, cell_dir, summary, started, wall, {**versions, **power}, git)
             append_run(runs_csv, cell, summary, wall)
             done += 1
         except (Exception, SystemExit):

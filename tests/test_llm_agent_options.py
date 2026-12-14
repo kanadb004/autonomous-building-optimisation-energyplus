@@ -13,6 +13,11 @@ class StubClient:
         self.events = []
         self.prompt_eval_count = 100
 
+    resident = ()
+
+    def ps(self):
+        return {"models": [{"model": m} for m in self.resident]}
+
     def generate(self, **kwargs):
         self.events.append(("unload", kwargs))
 
@@ -111,7 +116,7 @@ def test_call_log_has_latency_and_durations():
     agent = make_agent([GOOD])
     agent.propose(STATE, {}, {})
     (c,) = agent.last_stats["call_log"]
-    assert set(c) == {"latency_s", "prompt_eval_count", "prompt_eval_duration", "eval_duration", "done_reason"}
+    assert set(c) == {"latency_s", "prompt_eval_count", "prompt_eval_duration", "eval_count", "eval_duration", "done_reason"}
     assert c["prompt_eval_count"] == 100 and c["latency_s"] >= 0
 
 
@@ -245,3 +250,37 @@ def test_cli_encoding_and_num_ctx():
 
     agent, _, _ = build_llm_agent(llm_overrides(cli_args(encoding="toon", precision=1, num_ctx=16384)))
     assert (agent.encoding, agent.precision, agent.num_ctx) == ("toon", 1, 16384)
+
+
+def test_every_resident_model_is_unloaded_before_warmup_and_the_first_decision():
+    agent = make_agent([GOOD, GOOD])
+    agent._client.resident = ("other:7b", "m")
+    agent.warmup()
+    agent.propose(STATE, {}, {})
+    kinds = [kind for kind, _ in agent._client.events]
+    assert kinds == ["unload", "unload", "chat", "chat"]
+    assert [e[1]["model"] for e in agent._client.events[:2]] == ["other:7b", "m"]
+    assert all(e[1]["keep_alive"] == 0 for e in agent._client.events[:2])
+    assert agent.unloaded == {"models": ["other:7b", "m"], "failed": []}
+
+
+def test_unload_failure_of_one_model_is_recorded_and_not_fatal():
+    agent = make_agent([GOOD])
+    agent._client.resident = ("other:7b",)
+
+    def generate(**kw):
+        if kw["model"] == "other:7b":
+            raise ConnectionError("busy")
+        agent._client.events.append(("unload", kw))
+
+    agent._client.generate = generate
+    assert agent.warmup() >= 0
+    assert agent.unloaded == {"models": ["m"], "failed": ["other:7b"]}
+    assert len(agent._client.calls) == 1  # the warm-up still ran
+
+
+def test_unload_when_the_resident_list_is_unavailable_still_unloads_own_model():
+    agent = make_agent([GOOD])
+    agent._client.ps = lambda: (_ for _ in ()).throw(ConnectionError("down"))
+    agent.warmup()
+    assert agent.unloaded == {"models": ["m"], "failed": []}

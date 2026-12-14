@@ -423,7 +423,7 @@ def test_no_window_length_keeps_everything(tmp_path):
 
 def test_per_call_latency_cold_and_warm(tmp_path):
     def call(lat, pe=2e9, ev=1e9):
-        return {"latency_s": lat, "prompt_eval_count": 1000, "prompt_eval_duration": int(pe), "eval_duration": int(ev)}
+        return {"latency_s": lat, "prompt_eval_count": 1000, "prompt_eval_duration": int(pe), "eval_count": 50, "eval_duration": int(ev)}
 
     pairs = [
         (entry("2020-01-14T00:00:00"), event("2020-01-14T00:00:00", latency_s=20.0, llm_calls=2, calls=[call(14.4), call(5.0)])),
@@ -435,6 +435,16 @@ def test_per_call_latency_cold_and_warm(tmp_path):
     assert m["call_latency_p50_s"] == pytest.approx(8.0)  # warm: 5, 8, 10
     assert m["call_prompt_eval_p50_s"] == pytest.approx(2.0)
     assert m["calls_per_decision_mean"] == pytest.approx(4 / 3)
+    assert m["prefill_tokens_per_s_p50"] == pytest.approx(500.0)  # 1000 tokens in 2 s
+    assert m["generation_tokens_per_s_p50"] == pytest.approx(50.0)  # 50 tokens in 1 s
+
+
+def test_throughput_is_nan_without_calls_and_unload_record_is_ignored(tmp_path):
+    run = sample_run(tmp_path)
+    with (run / "agent_events.jsonl").open("a") as f:
+        f.write(json.dumps({"event": "unload", "models": ["m"], "failed": []}) + "\n")
+    m = decision_metrics(run, 60)
+    assert m["prefill_tokens_per_s_p50"] is None and m["generation_tokens_per_s_p50"] is None
 
 
 def test_events_without_call_log_give_nan_not_errors(tmp_path):

@@ -99,6 +99,7 @@ def record_call(stats: dict, messages: list, reply, response, num_ctx: int, late
             "latency_s": round(latency_s, 3),
             "prompt_eval_count": usage["prompt_eval_count"],
             "prompt_eval_duration": response.get("prompt_eval_duration") or 0,
+            "eval_count": usage["eval_count"],
             "eval_duration": response.get("eval_duration") or 0,
             "done_reason": response.get("done_reason"),
         }
@@ -220,6 +221,7 @@ class LLMAgent:
         self.precision = precision
         self.last_usage: dict | None = None
         self.last_stats: dict = new_stats()
+        self.unloaded: dict = {"models": [], "failed": []}
         self._client = ollama.Client(host=host, timeout=request_timeout_s)
         self._system_prompt = load_system_prompt()
 
@@ -282,13 +284,26 @@ class LLMAgent:
                 messages.append({"role": "user", "content": REPAIR_PROMPT_TEMPLATE.format(error=e)})
         raise last_error
 
-    def unload(self) -> None:
-        """Drop the model from memory so Ollama's prompt cache starts empty.
-        A failure is not fatal."""
+    def unload(self) -> dict:
+        """Unload every model Ollama has resident (plus this one), so no earlier
+        model holds memory and the prompt cache starts empty. A failure is not
+        fatal; the result lists what was unloaded and what failed."""
+        names = []
         try:
-            self._client.generate(model=self.model, keep_alive=0)
+            names = [m.get("model") or m.get("name") if isinstance(m, dict) else (m.model or m.name)
+                     for m in self._client.ps()["models"]]
         except Exception as e:
-            print(f"[llm_agent] unload failed: {e}", flush=True)
+            print(f"[llm_agent] could not list resident models: {e}", flush=True)
+        done, failed = [], []
+        for name in dict.fromkeys([*names, self.model]):
+            try:
+                self._client.generate(model=name, keep_alive=0)
+                done.append(name)
+            except Exception as e:
+                failed.append(name)
+                print(f"[llm_agent] unload of {name} failed: {e}", flush=True)
+        self.unloaded = {"models": done, "failed": failed}
+        return self.unloaded
 
     def warmup(self) -> float:
         """Unload, then one throwaway completion so the model is loaded (and
@@ -353,8 +368,10 @@ class FakeLLMAgent:
     num_ctx = 8192
     system_prompt = ""
 
-    def unload(self) -> None:
-        pass
+    unloaded = {"models": [], "failed": []}
+
+    def unload(self) -> dict:
+        return self.unloaded
 
     def warmup(self) -> float:
         return 0.0

@@ -336,6 +336,8 @@ async def run_agent_session(
     # The model is loaded before the server starts, so the first decision does
     # not pay for it and no handshake deadline runs meanwhile.
     warmup_s = llm_agent.warmup() if warmup else None
+    if warmup:
+        _append_jsonl(events_path, {"event": "unload", **llm_agent.unloaded})
     metrics.write_run_config(
         out_dir,
         period_days=period_days,
