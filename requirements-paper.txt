@@ -1,5 +1,6 @@
 # Paper experiments (Sinergym plant). Needs EnergyPlus 25.1 at ~/Applications/EnergyPlus-25-1-0.
-# SB3 and torch are added in P7.
 sinergym==3.12.2
 gymnasium==1.4.0
 scipy==1.18.1
+stable-baselines3==2.9.2
+torch==2.15.0
