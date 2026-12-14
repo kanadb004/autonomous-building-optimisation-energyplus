@@ -53,6 +53,44 @@ def record_from_obs(obs_dict: dict, timestamp: datetime, run_id: str, mode: str,
     return record
 
 
+def make_env(env_id, runperiod, workspace: Path, mute_console: bool = False):
+    """The Sinergym env with the zone temperature and occupancy variables and the
+    seasonal comfort bands in its reward. Shared by the runner and RL training."""
+    import gymnasium as gym
+    import sinergym  # noqa: F401  (registers the environments)
+    import sinergym.config.modeling as modeling
+    import sinergym.simulators.eplus as sg_eplus
+    import sinergym.utils.logger as sg_logger
+    from tqdm import tqdm
+
+    # Sinergym fixes its workspace root at import time; point it here instead.
+    workspace.mkdir(parents=True, exist_ok=True)
+    modeling.CWD = str(workspace)
+    if mute_console:
+        # The MCP server's stdout is the protocol channel. Sinergym writes
+        # its logs and progress bar there, so send both to stderr.
+        sg_logger.TqdmLoggingHandler.emit = lambda h, r: tqdm.write(h.format(r), file=sys.stderr)
+        sg_eplus.sys = SimpleNamespace(stdout=sys.stderr)
+
+    base = gym.spec(env_id).kwargs["variables"]
+    variables = {k: v for k, v in base.items() if k not in ("air_temperature", "people_occupant")}
+    for i, zone in enumerate(ZONE_NAMES, 1):
+        variables[f"temp_z{i}"] = ("Zone Air Temperature", zone)
+        variables[f"occ_z{i}"] = ("Zone People Occupant Count", zone)
+    reward_kwargs = {
+        "temperature_variables": [f"temp_z{i}" for i in range(1, 6)],
+        "energy_variables": ["HVAC_electricity_demand_rate"],
+        "range_comfort_winter": (20.0, 23.5),
+        "range_comfort_summer": (23.0, 26.0),
+    }
+    return gym.make(
+        env_id,
+        variables=variables,
+        reward_kwargs=reward_kwargs,
+        building_config={"runperiod": runperiod, "timesteps_per_hour": 60 // STEP_MINUTES},
+    )
+
+
 class SinergymRunner(SimulationRunner):
     def __init__(self, *, env_id, seed, runperiod, output_dir, run_id, limits=guardrails.SINERGYM_5ZONE_LIMITS, **kwargs):
         super().__init__(
@@ -86,40 +124,7 @@ class SinergymRunner(SimulationRunner):
             self._decision_log_file.close()
 
     def _make_env(self):
-        import gymnasium as gym
-        import sinergym  # noqa: F401  (registers the environments)
-        import sinergym.config.modeling as modeling
-        import sinergym.simulators.eplus as sg_eplus
-        import sinergym.utils.logger as sg_logger
-        from tqdm import tqdm
-
-        # Sinergym fixes its workspace root at import time; point it here instead.
-        workspace = self.output_dir / "sinergym"
-        workspace.mkdir(exist_ok=True)
-        modeling.CWD = str(workspace)
-        if self.mute_console:
-            # The MCP server's stdout is the protocol channel. Sinergym writes
-            # its logs and progress bar there, so send both to stderr.
-            sg_logger.TqdmLoggingHandler.emit = lambda h, r: tqdm.write(h.format(r), file=sys.stderr)
-            sg_eplus.sys = SimpleNamespace(stdout=sys.stderr)
-
-        base = gym.spec(self.env_id).kwargs["variables"]
-        variables = {k: v for k, v in base.items() if k not in ("air_temperature", "people_occupant")}
-        for i, zone in enumerate(ZONE_NAMES, 1):
-            variables[f"temp_z{i}"] = ("Zone Air Temperature", zone)
-            variables[f"occ_z{i}"] = ("Zone People Occupant Count", zone)
-        reward_kwargs = {
-            "temperature_variables": [f"temp_z{i}" for i in range(1, 6)],
-            "energy_variables": ["HVAC_electricity_demand_rate"],
-            "range_comfort_winter": (20.0, 23.5),
-            "range_comfort_summer": (23.0, 26.0),
-        }
-        return gym.make(
-            self.env_id,
-            variables=variables,
-            reward_kwargs=reward_kwargs,
-            building_config={"runperiod": self.runperiod, "timesteps_per_hour": 60 // STEP_MINUTES},
-        )
+        return make_env(self.env_id, self.runperiod, self.output_dir / "sinergym", self.mute_console)
 
     def _run_env(self) -> None:
         env = self._make_env()
