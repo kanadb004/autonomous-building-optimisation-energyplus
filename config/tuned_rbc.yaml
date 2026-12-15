@@ -23,6 +23,7 @@ grid:
   - 15.0
   - 17.0
   - 18.3
+  - 20.0
   unoccupied_cool_c:
   - 27.0
   - 28.0
@@ -38,21 +39,19 @@ params:
       source: rbc5zone
       ref_kwh: 206.3648550347222
       ref_kelvin_hours: 14.804338932037354
-      combos: 81
+      combos: 108
       combos_meeting_comfort: 0
     summer:
       setpoints:
-        occupied_heat_c: 20.0
-        occupied_cool_c: 24.5
-        unoccupied_heat_c: 15.0
-        unoccupied_cool_c: 27.0
-      source: search
-      kwh: 429.3233470833333
-      kelvin_hours: 21.87654447555542
+        occupied_heat_c: 23.0
+        occupied_cool_c: 26.0
+        unoccupied_heat_c: 23.0
+        unoccupied_cool_c: 26.0
+      source: rbc5zone
       ref_kwh: 396.5710020138889
       ref_kelvin_hours: 23.33182716369629
-      combos: 81
-      combos_meeting_comfort: 18
+      combos: 108
+      combos_meeting_comfort: 24
   mixed:
     winter:
       setpoints:
@@ -63,7 +62,7 @@ params:
       source: rbc5zone
       ref_kwh: 769.9567548546007
       ref_kelvin_hours: 8.423849105834961
-      combos: 81
+      combos: 108
       combos_meeting_comfort: 0
     summer:
       setpoints:
@@ -76,8 +75,8 @@ params:
       kelvin_hours: 22.137147903442383
       ref_kwh: 392.8128181163194
       ref_kelvin_hours: 22.401427745819092
-      combos: 81
-      combos_meeting_comfort: 54
+      combos: 108
+      combos_meeting_comfort: 72
   cool:
     winter:
       setpoints:
@@ -88,18 +87,18 @@ params:
       source: rbc5zone
       ref_kwh: 521.3729739279514
       ref_kelvin_hours: 21.245158195495605
-      combos: 81
+      combos: 108
       combos_meeting_comfort: 0
     summer:
       setpoints:
         occupied_heat_c: 20.0
-        occupied_cool_c: 24.5
-        unoccupied_heat_c: 15.0
-        unoccupied_cool_c: 29.0
+        occupied_cool_c: 25.5
+        unoccupied_heat_c: 20.0
+        unoccupied_cool_c: 27.0
       source: search
-      kwh: 159.83677144748265
-      kelvin_hours: 66.77652072906494
+      kwh: 155.7158940451389
+      kelvin_hours: 66.13996315002441
       ref_kwh: 375.62230495225697
       ref_kelvin_hours: 66.98630809783936
-      combos: 81
-      combos_meeting_comfort: 45
+      combos: 108
+      combos_meeting_comfort: 66
