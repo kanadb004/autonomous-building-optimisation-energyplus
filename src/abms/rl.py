@@ -22,7 +22,7 @@ LIMITS = guardrails.SINERGYM_5ZONE_LIMITS
 REPEAT = 4
 LOW = np.array([LIMITS.heating_min_c, LIMITS.cooling_min_c], dtype=np.float32)
 HIGH = np.array([LIMITS.heating_max_c, LIMITS.cooling_max_c], dtype=np.float32)
-N_FEATURES = 9
+N_FEATURES = 10
 # Fixed scaling constants; interval kWh is for one 15-minute step.
 OUTDOOR_MID_C, OUTDOOR_SPAN_C = 10.0, 15.0
 INDOOR_MID_C, INDOOR_SPAN_C = 22.0, 5.0
@@ -55,6 +55,8 @@ def features(record: dict) -> np.ndarray:
         sum(occupied) / len(occupied),
         *scale_setpoints(record["heating_setpoint_c"], record["cooling_setpoint_c"]),
         record["hvac_electricity_interval_kwh"] / KWH_SPAN,
+        # Same dates as the reward's summer band (1 June to 30 September).
+        float(6 <= ts.month <= 9),
     ]
     return np.array(vec, dtype=np.float32)
 

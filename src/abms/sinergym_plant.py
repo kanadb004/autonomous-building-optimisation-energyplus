@@ -77,7 +77,10 @@ def make_env(env_id, runperiod, workspace: Path, mute_console: bool = False):
     for i, zone in enumerate(ZONE_NAMES, 1):
         variables[f"temp_z{i}"] = ("Zone Air Temperature", zone)
         variables[f"occ_z{i}"] = ("Zone People Occupant Count", zone)
+    # Start from the registered reward parameters; only the variable names and
+    # comfort bands change.
     reward_kwargs = {
+        **gym.spec(env_id).kwargs["reward_kwargs"],
         "temperature_variables": [f"temp_z{i}" for i in range(1, 6)],
         "energy_variables": ["HVAC_electricity_demand_rate"],
         "range_comfort_winter": (20.0, 23.5),

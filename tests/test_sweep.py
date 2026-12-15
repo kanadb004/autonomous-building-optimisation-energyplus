@@ -228,6 +228,14 @@ def test_aggregate_skips_quick_under_a_real_root(tmp_path):
     assert len(aggregate.collect(tmp_path)) == 1
 
 
+def test_aggregate_ignores_search_and_policy_folders(tmp_path):
+    fake_cell(tmp_path, "benchmark", 0)
+    for name in ("tune", "rl", "rl_smoke", "baselines_wrong_reward"):
+        (tmp_path / name / "x").mkdir(parents=True)
+        (tmp_path / name / "x" / "summary.json").write_text("{}")
+    assert len(aggregate.collect(tmp_path)) == 1
+
+
 def test_aggregate_fails_without_manifest(tmp_path):
     cell = fake_cell(tmp_path, "benchmark", 0)
     (tmp_path / cell.cell_id / "manifest.json").unlink()

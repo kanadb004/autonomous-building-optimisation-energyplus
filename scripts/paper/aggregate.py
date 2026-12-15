@@ -25,6 +25,8 @@ import yaml  # noqa: E402
 
 from abms import config, metrics  # noqa: E402
 
+# Search runs and trained policies live beside the studies but are not cells.
+SKIP_DIRS = ("tune", "rl", "rl_smoke")
 REFERENCE_DAYS = 3
 REFERENCE_STUDIES = ("encoding", "faults")
 CELL_KEYS = ("cell_id", "study", "plant", "climate", "season", "arm", "subject", "seed", "days", "platform")
@@ -72,6 +74,8 @@ def collect(root: Path, allow_fake: bool = False, accepted=None) -> list:
     for summary_path in sorted(root.rglob("summary.json")):
         rel = summary_path.relative_to(root)
         if rel.parts[0] == "quick" and root.name != "quick":
+            continue
+        if rel.parts[0] in SKIP_DIRS or rel.parts[0].endswith("_wrong_reward"):
             continue
         manifest_path = summary_path.with_name("manifest.json")
         if not manifest_path.exists():

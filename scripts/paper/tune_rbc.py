@@ -29,7 +29,7 @@ SEED = 99
 GRID = {
     "occupied_heat_c": (20.0, 21.0, 22.0),
     "occupied_cool_c": (23.5, 24.5, 25.5),
-    "unoccupied_heat_c": (15.0, 17.0, 18.3),
+    "unoccupied_heat_c": (15.0, 17.0, 18.3, 20.0),
     "unoccupied_cool_c": (27.0, 28.0, 29.0),
 }
 OUT_PATH = REPO_ROOT / "config" / "tuned_rbc.yaml"
@@ -84,13 +84,14 @@ def rbc5zone_setpoints(season: str) -> dict:
 
 def select(ref: dict, results: list, season: str) -> dict:
     """Entry for one climate and season: the cheapest combination that is no less
-    comfortable than the reference, else the reference's own setpoints."""
+    comfortable than the reference. The reference's own setpoints compete too, so
+    the result is never worse than the reference on the tuning window."""
     ok = [r for r in results if r["comfort_kelvin_hours"] <= ref["comfort_kelvin_hours"]]
     info = {"ref_kwh": ref["total_hvac_kwh"], "ref_kelvin_hours": ref["comfort_kelvin_hours"],
             "combos": len(results), "combos_meeting_comfort": len(ok)}
-    if not ok:
+    best = min(ok, key=lambda r: r["total_hvac_kwh"], default=None)  # first in grid order on a tie
+    if best is None or best["total_hvac_kwh"] >= ref["total_hvac_kwh"]:
         return {"setpoints": rbc5zone_setpoints(season), "source": "rbc5zone", **info}
-    best = min(ok, key=lambda r: r["total_hvac_kwh"])  # first in grid order on a tie
     return {"setpoints": best["params"], "source": "search", "kwh": best["total_hvac_kwh"],
             "kelvin_hours": best["comfort_kelvin_hours"], **info}
 
