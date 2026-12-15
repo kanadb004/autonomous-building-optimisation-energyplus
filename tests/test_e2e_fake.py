@@ -197,3 +197,16 @@ def test_short_window_is_a_prefix_of_the_long_one(tmp_path):
 
     a, b = window_rows(short), window_rows(long_)
     assert len(a) > 200 and a == b
+
+
+@pytest.mark.energyplus
+def test_built_env_keeps_the_registered_reward_parameters(tmp_path):
+    from abms.sinergym_plant import make_env
+
+    env = make_env("Eplus-5zone-mixed-continuous-stochastic-v1", (1, 1, 1991, 1, 2, 1991), tmp_path)
+    try:
+        reward = env.unwrapped.reward_fn
+        assert (reward.W_energy, reward.lambda_energy, reward.lambda_temp) == (0.5, 1e-4, 1.0)
+        assert reward.range_comfort_summer == (23.0, 26.0) and reward.range_comfort_winter == (20.0, 23.5)
+    finally:
+        env.close()

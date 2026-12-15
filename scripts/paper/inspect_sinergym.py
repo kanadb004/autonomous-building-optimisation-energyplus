@@ -57,6 +57,7 @@ def describe(climate):
 def extended(climate, **kw):
     base = make(climate).unwrapped.variables
     reward_kwargs = {
+        **gym.spec(f"Eplus-5zone-{climate}-continuous-stochastic-v1").kwargs["reward_kwargs"],
         "temperature_variables": [f"temp_z{i}" for i in range(1, 6)],
         "energy_variables": ["HVAC_electricity_demand_rate"],
         "range_comfort_winter": (20.0, 23.5),

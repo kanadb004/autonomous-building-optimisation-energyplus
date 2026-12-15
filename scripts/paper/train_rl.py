@@ -75,7 +75,12 @@ def main(argv=None) -> int:
         return 0
     out.mkdir(parents=True, exist_ok=True)
     env_id = config.load()["paper"]["climates"][args.climate]
-    env = Monitor(GuardrailActionWrapper(make_env(env_id, TRAIN_RUNPERIOD, out / "sinergym")), str(out / "curve"))
+    base_env = make_env(env_id, TRAIN_RUNPERIOD, out / "sinergym")
+    fn = base_env.unwrapped.reward_fn
+    reward = {"class": type(fn).__name__, "energy_weight": fn.W_energy, "lambda_energy": fn.lambda_energy,
+              "lambda_temperature": fn.lambda_temp, "range_comfort_winter": fn.range_comfort_winter,
+              "range_comfort_summer": fn.range_comfort_summer}
+    env = Monitor(GuardrailActionWrapper(base_env), str(out / "curve"))
     model = build_model(args.algo, env, args.seed, args.learning_rate)
     t0 = time.monotonic()
     model.learn(total_timesteps=args.steps)
@@ -95,7 +100,7 @@ def main(argv=None) -> int:
         "episode_agent_steps": AGENT_STEPS_PER_YEAR, "episodes": len(rewards),
         "learning_rate": args.learning_rate if args.learning_rate is not None else "library default",
         "library_defaults_except": {"device": "cpu", "torch_threads": TORCH_THREADS},
-        "policy": "MlpPolicy", "reward": "Sinergym LinearReward, energy_weight 0.5, summed over the 4 held steps",
+        "policy": "MlpPolicy", "reward": reward, "reward_note": "summed over the 4 held steps",
         "versions": {"stable_baselines3": stable_baselines3.__version__, "torch": torch.__version__},
         "git_sha": sha, "wall_s": round(wall, 1), "agent_steps_per_s": round(args.steps / wall, 2),
         "plateau_change": plateau_change(rewards, lengths),

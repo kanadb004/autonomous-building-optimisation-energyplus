@@ -51,6 +51,15 @@ def test_features_are_finite_with_a_fixed_length():
     assert rl.features(record(timestamp="1991-01-19T12:00:00"))[2] == 0.0
 
 
+def test_summer_flag_follows_the_reward_dates():
+    flags = {m: rl.features(record(timestamp=f"1991-{m:02d}-15T12:00:00"))[-1] for m in range(1, 13)}
+    assert [m for m, f in flags.items() if f == 1.0] == [6, 7, 8, 9]
+    assert rl.features(record(timestamp="1991-05-31T23:00:00"))[-1] == 0.0
+    assert rl.features(record(timestamp="1991-06-01T00:00:00"))[-1] == 1.0
+    assert rl.features(record(timestamp="1991-09-30T23:00:00"))[-1] == 1.0
+    assert rl.features(record(timestamp="1991-10-01T00:00:00"))[-1] == 0.0
+
+
 def test_features_survive_out_of_range_reset_setpoints():
     assert np.isfinite(rl.features(record(heating_setpoint_c=12.8, cooling_setpoint_c=40.0))).all()
 
