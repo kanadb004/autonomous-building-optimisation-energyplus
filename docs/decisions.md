@@ -918,84 +918,117 @@ folders and `scripts/paper/aggregate.py` turns run folders into one CSV.
 
 ## Baselines: tuned rule-based, PPO and SAC
 
-- **Tuned rule-based search.** 81 setpoint combinations (occupied heating
-  20/21/22, occupied cooling 23.5/24.5/25.5, unoccupied heating 15/17/18.3,
-  unoccupied cooling 27/28/29 C) per climate and season, run beside the default
-  rule-based controller on held-out windows (Feb 11-17 and Aug 11-17, seed 99; the
-  test windows and seeds are never used). The pick is the lowest energy among
-  combinations whose comfort Kelvin-hours do not exceed the default controller's;
-  if none qualify the default controller's own setpoints are used. 486 runs, about
-  11 min on 2 workers. Result in `config/tuned_rbc.yaml`:
+- **Reward bug and first results.** The env builder passed its own reward
+  parameters, which replaced the registered ones and dropped the energy scale
+  (`lambda_energy` 1e-4). Sinergym fell back to 1.0, so energy was weighted
+  10,000x too high in all six first trainings. Those policies saturated the
+  setpoints (occupied 20 / 26 C), matched the greedy arm (about 188 kWh and 251
+  Kelvin-hours per run, against 404 and 33.5 for the default rule-based
+  controller) and had a flat episode reward of about -2.3e7. An earlier version
+  of this entry blamed the default reward weight; that was wrong. The
+  outputs are kept as `results/paper/rl_wrong_reward` and
+  `results/paper/baselines_wrong_reward` and are not used. The builders now start
+  from the registered parameters and override only the variable names and
+  comfort bands; a test checks energy weight 0.5, `lambda_energy` 1e-4 and
+  `lambda_temperature` 1.0 on the built env, and each policy's `config.json`
+  records the reward parameters it was trained with.
+- **Tuned rule-based search.** 108 setpoint combinations per climate and season
+  (occupied heating 20/21/22, occupied cooling 23.5/24.5/25.5, unoccupied
+  heating 15/17/18.3/20, unoccupied cooling 27/28/29 C) beside the default
+  controller, on held-out windows (Feb 11-17 and Aug 11-17, seed 99; test
+  windows and seeds are never used). The pick is the lowest energy among
+  combinations whose comfort Kelvin-hours do not exceed the default
+  controller's, and the default controller's own setpoints compete too, so the
+  result is never worse than it on the tuning window. 654 runs. Result in
+  `config/tuned_rbc.yaml`:
 
   | Climate | Winter | Summer (occ heat / occ cool / unocc heat / unocc cool) | Summer kWh (default) | Combos comfortable |
   |---|---|---|---|---|
-  | hot | default setpoints (0/81) | 20 / 24.5 / 15 / 27 | 429.3 (396.6) | 18/81 |
-  | mixed | default setpoints (0/81) | 20 / 25.5 / 15 / 27 | 341.7 (392.8) | 54/81 |
-  | cool | default setpoints (0/81) | 20 / 24.5 / 15 / 29 | 159.8 (375.6) | 45/81 |
+  | hot | default (0/108) | default (23 / 26 band; none cheaper) | 396.6 | 24/108 |
+  | mixed | default (0/108) | 20 / 25.5 / 15 / 27 | 341.7 (392.8) | 72/108 |
+  | cool | default (0/108) | 20 / 25.5 / 20 / 27 | 155.7 (375.6) | 66/108 |
 
-  In winter no combination matches the default controller's comfort, so the tuned
-  arm equals the default one there. In hot summer the comfort constraint binds and
-  the tuned arm uses more energy than the default (429 vs 397 kWh on the tuning
-  window); that is the rule as written and is reported as is.
-- **RL training.** Stable-baselines3 2.9.2 with torch 2.15.0 (CPU, 2 threads),
+  In winter no combination matches the default controller's comfort. In hot
+  summer the combinations that match its comfort cost more energy than it does,
+  so the default setpoints stay. The earlier 81-combination search had picked a
+  hot-summer band that used more energy (429 kWh) than the default; the new
+  candidate rule removes that case.
+- **RL training.** Stable-baselines3 2.9.2, torch 2.15.0 (CPU, 2 threads),
   MlpPolicy, library defaults, seed 100, one policy per algorithm and climate.
   One agent step is one 60-minute decision held for four 15-minute plant steps,
   rewards summed; an episode is the full year (8,760 agent steps). Budgets: SAC
-  300,000 agent steps, PPO 500,000. Observation is 9 features (hour sin/cos,
+  300,000 agent steps, PPO 500,000. Observation: 10 features (hour sin/cos,
   weekday, outdoor and mean zone temperature, occupied fraction, previous
-  setpoints, last interval kWh); the action is the two setpoints, scaled, passed
-  through the same guardrails as every other arm. The reward is the plant's
-  default linear reward (energy weight 0.5). Training episodes cover the whole
-  year, including the test-window days, under different stochastic weather.
-- **Timings.** SAC about 2,200 s per climate (136-138 agent steps/s), PPO 783-861 s
-  (581-638 agent steps/s); smoke runs of 5,000 steps gave 141 and 540 steps/s.
-  All six runs finished sequentially in 2 h 41 min after the search.
-- **Plateau check.** Relative change of mean episode reward between the episodes
-  covering the last 20% of steps and the 20% before. SAC: hot 1.7e-5, mixed
-  -0.0145, cool 0.0034. PPO: hot 0.034, mixed 0.070, cool 0.073.
+  setpoints, last interval kWh, summer flag for 1 June to 30 September); the
+  action is the two setpoints, scaled, passed through the same guardrails as every
+  other arm. Reward: the plant's linear reward with energy weight 0.5,
+  `lambda_energy` 1e-4, `lambda_temperature` 1.0. Training episodes cover the
+  whole year, including the test-window days, under different stochastic weather.
+  A 1-episode SAC check before the long runs gave -14,861 (mixed), against -2e7
+  before the fix.
+- **Timings.** SAC 2,207-2,552 s per climate (118-136 agent steps/s), PPO 767-833 s
+  (600-652 agent steps/s). The six runs took 3 h 03 min one after the other.
+- **Learning.** Episode reward, first to last episode: SAC hot -18.6k to -10.4k,
+  mixed -14.9k to -8.7k, cool -17.5k to -10.8k; PPO hot -63.0k to -10.4k, mixed
+  -69.0k to -9.8k, cool -81.0k to -11.4k. Plateau change (mean episode reward over
+  the episodes covering the last 20% of steps against the 20% before): SAC -0.0012
+  / 0.0128 / 0.0064 (hot / mixed / cool), PPO 0.0014 / 0.0069 / 0.0128.
+- **Beats greedy.** On the held-out windows (seed 99), by training reward summed
+  per window, every policy beats the greedy setback arm in every climate and
+  season (for example mixed winter: SAC -271, PPO -295, greedy -4,131; hot summer:
+  SAC -140, PPO -144, greedy -953). 12 of 12 comparisons.
 - **Gate verdicts (SAC vs default rule-based, test windows, seeds 0-2).** The
-  energy clause is met in every climate (hot 34.2%, mixed 51.9%, cool 76.7% lower)
-  but the comfort clause is not: Kelvin-hours are 8.2x, 12.4x and 5.7x the
-  default controller's, against a limit of 1.5x. The plateau clause (change under
-  2%) holds in all three, so the gate passes on that clause and no retune was
-  run. This is a literal pass and should not be read as learning: SAC's episode
-  reward is flat from the first episode (hot: -23.4M first, -23.0M last), and
-  both RL policies sit on the greedy arm's numbers. Their applied setpoints are
-  at the guardrail edge (occupied 20 / 26 C) in most decisions, which saves energy
-  and gives up comfort. PPO's numbers match SAC's (energy 33.7%, 51.4%, 76.5%
-  lower; Kelvin-hours 8.2x, 12.3x, 5.7x). The default reward at energy weight 0.5
-  evidently favours the saturated policy; changing the weight or the budget was
-  outside what was pre-registered and is left open.
-- **Baselines on the test windows.** 108 runs (6 arms x 3 climates x 2 seasons x
-  3 seeds), all done, none failed, all at SHA `9cb11a0`. Mean per run over all
-  climates and seasons (energy kWh / comfort Kelvin-hours, seed spread in
-  brackets for energy):
+  energy clause is not met in any climate: SAC uses 26.2% (hot), 30.4% (mixed)
+  and 20.9% (cool) more energy than the default controller. Comfort is better
+  than the default's (Kelvin-hours 0.95x, 0.86x, 0.86x). The plateau clause (change
+  under 2%) holds in all three climates and, with the added comfort condition
+  (at most 1.5x the default's Kelvin-hours), the gate passes in hot, mixed and
+  cool on that clause. No retune was run. PPO, not part of the gate: 48.3%, 57.4%
+  and 55.2% more energy at 0.96x, 0.86x and 0.90x the Kelvin-hours. With the
+  reward at its registered scale, comfort dominates energy, so the learned
+  policies buy comfort with energy; they do not save energy against the default
+  controller on these windows.
+- **Baselines on the test windows.** 108 runs (6 arms x 3 climates x 2 seasons x 3
+  seeds), none failed, all at SHA `35669ca`. Mean per run over all climates and
+  seasons:
 
-  | Arm | kWh | std | K.h |
-  |---|---|---|---|
-  | default rule-based (RBC5Zone) | 404.1 | 103.4 | 33.5 |
-  | tuned rule-based | 361.4 | 148.1 | 33.2 |
-  | rule-based (guardrailed) | 306.3 | 122.1 | 83.0 |
-  | greedy | 186.8 | 97.6 | 253.0 |
-  | PPO | 189.5 | 99.6 | 250.8 |
-  | SAC | 188.0 | 98.8 | 250.7 |
+  | Arm | kWh | K.h |
+  |---|---|---|
+  | default rule-based (RBC5Zone) | 404.1 | 33.5 |
+  | tuned rule-based | 357.2 | 33.3 |
+  | rule-based (guardrailed) | 306.3 | 83.0 |
+  | greedy | 186.8 | 253.0 |
+  | PPO | 622.0 | 30.7 |
+  | SAC | 510.7 | 29.9 |
 
-  (The std column is over all runs, so it mostly shows the climate and season
-  spread.) Per climate and season means are in `results/paper/baselines/results.csv`.
+  Per climate and season means are in `results/paper/results.csv`
+  (study `baselines`). The default root now aggregates cleanly: the tuning, policy
+  and wrong-reward folders are skipped.
+- **Added after the first test results were seen.** Three changes were made after
+  the first (wrong-reward) baselines had been evaluated on the test windows, and
+  the second set of policies was trained with them:
+  - The summer flag in the observation. The reward's comfort band changes on 1 June
+    and 30 September, and without a date or season feature the agent could not tell
+    which band applied. It uses the same dates as the reward.
+  - The default controller's setpoints as a candidate in the rule-based search,
+    and 20.0 C in the unoccupied heating grid. The first search could return a
+    band that used more energy than the default (hot summer), which is worse than
+    doing nothing; the grid edge was added because 18.3 was the top value and the
+    default's unoccupied heating is 20.
+  - The gate's plateau clause now also needs comfort at most 1.5x the default's. A
+    flat reward at a saturated, uncomfortable policy had passed the plateau
+    clause literally in the first results; a plateau only means something if the
+    policy it describes is usable.
+  No value was taken from test-window numbers, but the decision to make each change
+  followed seeing the first test results, so the table above is not blind to them.
 - **Deviations and conservative choices.**
-  - `src/abms/rl.py` is 124 lines, over the 100-line aim.
-  - No season flag in the features, as specified.
+  - `src/abms/rl.py` is over the 100-line aim.
   - The tuning grid is the same for both seasons.
-  - The retune rule fixed in advance was: double the steps at the default
-    learning rate for the failing climate and algorithm, keep the retuned policy as
-    the one of record and report both verdicts. It was not needed.
-  - One test (`test_one_day_fake_run`) was extended for the new unload record in
-    the events file; its other assertions are unchanged.
-  - The RL tests and the policy part of the sweep build test skip when
-    gymnasium is missing, because CI installs only the base requirements.
-  - `aggregate.py` run on the default root stops at the tuning runs, which have
-    no manifest; the baselines table was aggregated with
-    `--root results/paper/baselines`. The tuning folder should move or be skipped
-    before a full-root aggregate.
-  - PR #44 was merged before its CI run had registered; the run on main then
-    failed on the missing gymnasium import and was fixed in #46.
+  - The retune rule fixed in advance (double the steps at the default learning
+    rate, keep the retuned policy as the one of record) was not needed.
+  - One test (`test_one_day_fake_run`) was extended for the unload record in the
+    events file; its other assertions are unchanged.
+  - The RL tests and the policy part of the sweep build test skip when gymnasium is
+    missing, because CI installs only the base requirements.
+  - The beats-greedy comparison is a one-off script run on the held-out windows; it
+    is not part of the repository.
