@@ -984,10 +984,12 @@ folders and `scripts/paper/aggregate.py` turns run folders into one CSV.
   under 2%) holds in all three climates and, with the added comfort condition
   (at most 1.5x the default's Kelvin-hours), the gate passes in hot, mixed and
   cool on that clause. No retune was run. PPO, not part of the gate: 48.3%, 57.4%
-  and 55.2% more energy at 0.96x, 0.86x and 0.90x the Kelvin-hours. With the
-  reward at its registered scale, comfort dominates energy, so the learned
-  policies buy comfort with energy; they do not save energy against the default
-  controller on these windows.
+  and 55.2% more energy at 0.96x, 0.86x and 0.90x the Kelvin-hours. This is not a
+  trade of energy for comfort: SAC and PPO score below the default controller on
+  their own training reward in all 6 climate and season test cells (mean per
+  15-minute step: default -0.235, SAC -0.311, PPO -0.345) while using more
+  energy. They are library-default, fixed-budget, one-training-seed baselines
+  that did not reach the rule-based optimum.
 - **Baselines on the test windows.** 108 runs (6 arms x 3 climates x 2 seasons x 3
   seeds), none failed, all at SHA `35669ca`. Mean per run over all climates and
   seasons:

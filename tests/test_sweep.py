@@ -124,6 +124,22 @@ def test_estimate_prefers_measured_rates(tmp_path):
     assert sweep.estimate_hours(cells, MATRIX, runs) < planned
 
 
+def test_estimate_takes_rates_only_from_clean_rows(tmp_path):
+    cells = sweep.expand(MATRIX, "core")
+    one = lambda study, arm: next(c for c in cells if c.study == study and c.subject == "qwen3:4b" and c.arm == arm)  # noqa: E731
+    rows = [("benchmark", "full", 30), ("faults", "latency30", 90), ("native_tools", "native", 200),
+            ("guardrail_ablation", "no_guardrail", 70), ("encoding", "toon-p1", 10), ("encoding", "raw-p1", 150)]
+    runs = tmp_path / "runs.csv"
+    runs.write_text("cell_id,study,model_or_controller,decisions,wall_s,s_per_decision,platform\n" + "".join(
+        f"{study}/x/{arm}/qwen3_4b/seed0,{study},qwen3:4b,48,1,{rate},mac\n" for study, arm, rate in rows))
+    assert sweep.measured_rates(runs) == {("qwen3:4b", False): 30, ("qwen3:4b", True): 150}
+    hrs = lambda c: sweep.estimate_hours([c], MATRIX, runs)  # noqa: E731
+    over = MATRIX["planning"]["sim_overhead_s"]
+    assert abs(hrs(one("benchmark", "full")) - (168 * 30 + over) / 3600) < 1e-9
+    assert abs(hrs(one("native_tools", "native")) - (72 * 30 * MATRIX["planning"]["native_calls"] + over) / 3600) < 1e-9
+    assert abs(hrs(one("encoding", "raw-p1")) - (72 * 150 + over) / 3600) < 1e-9
+
+
 def test_atomic_write_leaves_no_temp_file(tmp_path):
     target = tmp_path / "summary.json"
     sweep.write_json_atomic(target, {"a": 1})
@@ -230,7 +246,7 @@ def test_aggregate_skips_quick_under_a_real_root(tmp_path):
 
 def test_aggregate_ignores_search_and_policy_folders(tmp_path):
     fake_cell(tmp_path, "benchmark", 0)
-    for name in ("tune", "rl", "rl_smoke", "baselines_wrong_reward"):
+    for name in ("tune", "rl", "rl_smoke", "pilot", "baselines_wrong_reward"):
         (tmp_path / name / "x").mkdir(parents=True)
         (tmp_path / name / "x" / "summary.json").write_text("{}")
     assert len(aggregate.collect(tmp_path)) == 1

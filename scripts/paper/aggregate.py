@@ -25,8 +25,9 @@ import yaml  # noqa: E402
 
 from abms import config, metrics  # noqa: E402
 
-# Search runs and trained policies live beside the studies but are not cells.
-SKIP_DIRS = ("tune", "rl", "rl_smoke")
+# Search runs, trained policies and pilot runs live beside the studies but are not
+# part of them.
+SKIP_DIRS = ("tune", "rl", "rl_smoke", "pilot")
 REFERENCE_DAYS = 3
 REFERENCE_STUDIES = ("encoding", "faults")
 CELL_KEYS = ("cell_id", "study", "plant", "climate", "season", "arm", "subject", "seed", "days", "platform")
