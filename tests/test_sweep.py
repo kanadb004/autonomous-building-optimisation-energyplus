@@ -231,11 +231,12 @@ def test_dry_run_prices_models_raw_and_injected_waits():
     hrs = lambda c: sweep.estimate_hours([c], MATRIX, none)  # noqa: E731
     slow, fast = one("benchmark", "qwen3:4b"), one("benchmark", "phi4-mini")
     assert hrs(slow) > hrs(fast)
-    assert abs(hrs(slow) - (168 * 33.4 + plan["sim_overhead_s"]) / 3600) < 1e-9
+    rate = plan["mac_s_per_decision"]["qwen3:4b"]
+    assert abs(hrs(slow) - (168 * rate + plan["sim_overhead_s"]) / 3600) < 1e-9
     assert hrs(one("encoding", "qwen3:4b", "raw-p1")) > 3 * hrs(one("encoding", "qwen3:4b", "toon-p1"))
-    base = 72 * 33.4 + plan["sim_overhead_s"]
+    base = 72 * rate + plan["sim_overhead_s"]
     assert abs(hrs(one("faults", "qwen3:4b", "latency30")) - (base + 72 * 30) / 3600) < 1e-9
-    assert abs(hrs(one("faults", "qwen3:4b", "timeout10")) - (base + 72 * 0.10 * plan["unset_deadline_s"]) / 3600) < 1e-9
+    assert abs(hrs(one("faults", "qwen3:4b", "timeout10")) - (base + 72 * 0.10 * MATRIX["s4_deadline_s"]) / 3600) < 1e-9
 
 
 def test_aggregate_skips_quick_under_a_real_root(tmp_path):
