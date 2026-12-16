@@ -144,27 +144,41 @@ def injected_wait_s(cell: Cell, matrix: dict) -> float:
     return n * latency + n * float(cell.flags.get("fault-timeout-p", 0)) * deadline
 
 
-def estimate_hours(cells: list, matrix: dict, runs_csv: Path) -> float:
-    """sum(decisions x s per decision) + injected waits + per-run overhead.
-    Measured rates in runs.csv (same model, raw or not) override the planning ones."""
-    plan = matrix["planning"]
+def measured_rates(runs_csv: Path) -> dict:
+    """Median s per decision in runs.csv, by (model, raw). The structured rate
+    comes from fault-free benchmark cells only, the raw rate from raw cells."""
     seen = {}
     if runs_csv.exists():
         for r in csv.DictReader(runs_csv.open()):
-            seen.setdefault((r["model_or_controller"], r["cell_id"].split("/")[2].startswith("raw")), []).append(float(r["s_per_decision"]))
+            arm = r["cell_id"].split("/")[2]
+            raw = arm.startswith("raw")
+            if raw or (r["study"] == "benchmark" and arm == "full"):
+                seen.setdefault((r["model_or_controller"], raw), []).append(float(r["s_per_decision"]))
+    return {key: statistics.median(values) for key, values in seen.items()}
+
+
+def estimate_hours(cells: list, matrix: dict, runs_csv: Path) -> float:
+    """sum(decisions x s per decision) + injected waits + per-run overhead.
+    Measured rates in runs.csv override the planning ones; a native decision
+    costs native_calls structured ones."""
+    plan = matrix["planning"]
+    seen = measured_rates(runs_csv)
     total = 0.0
     for c in cells:
         if c.kind == "controller":
             total += plan["non_llm_run_s"]
             continue
         raw = c.arm.startswith("raw")
-        if (c.subject, raw) in seen:
-            rate = statistics.median(seen[(c.subject, raw)])
-        elif raw:
-            rate = plan["raw_s_per_decision"]
-        else:
-            rate = plan["mac_s_per_decision"].get(c.subject, plan["colab_s_per_decision"]) if c.platform == "mac" else plan["colab_s_per_decision"]
-            rate *= plan["native_calls"] if c.flags.get("mode") == "native" else 1
+        rate = seen.get((c.subject, raw))
+        if rate is None:
+            if raw:
+                rate = plan["raw_s_per_decision"]
+            elif c.platform == "mac":
+                rate = plan["mac_s_per_decision"].get(c.subject, plan["colab_s_per_decision"])
+            else:
+                rate = plan["colab_s_per_decision"]
+        if c.flags.get("mode") == "native":
+            rate *= plan["native_calls"]
         total += c.days * 24 * rate + injected_wait_s(c, matrix) + plan["sim_overhead_s"]
     return total / 3600
 
@@ -195,7 +209,7 @@ def tool_versions(models: set) -> dict:
         import ollama
 
         digests = {m.model: m.digest for m in ollama.Client(host=host_url).list().models}
-        out["model_digests"] = {m: digests.get(m) for m in models}
+        out["model_digests"] = {m: digests.get(m) or digests.get(f"{m}:latest") for m in models}
     except Exception:
         out["ollama"], out["model_digests"] = None, {}
     return out
