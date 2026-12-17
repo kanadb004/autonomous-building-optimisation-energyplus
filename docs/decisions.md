@@ -296,6 +296,10 @@ exactly the code it did before; only the history behind it changed.
 
 ## Sinergym plant
 
+> Note, 2026-12-17: the `qwen3:4b` figures here come from a thinking-only build
+> (see "The 4B model build" below). They are harness checks, not results for
+> the 4B model now used.
+
 Findings from the paper-track spike (`scripts/paper/inspect_sinergym.py`,
 `scripts/paper/check_ollama.py`). Versions: EnergyPlus 25.1.0
 (`~/Applications/EnergyPlus-25-1-0`, run with `EPLUS_PATH` and `PYTHONPATH`
@@ -519,6 +523,10 @@ Live checks (2026-12-14, Mac, Ollama):
 
 ## Run protocol: window, latency, warm-up, thinking, schema
 
+> Note, 2026-12-17: the `qwen3:4b` figures here come from a thinking-only build
+> (see "The 4B model build" below). They are harness checks, not results for
+> the 4B model now used.
+
 Decided after the first real run (2026-12-14). Measured on the Mac, Ollama
 0.40.22, Sinergym mixed winter, 1 day, seed 0, structured mode.
 
@@ -608,6 +616,10 @@ Decided after the first real run (2026-12-14). Measured on the Mac, Ollama
 
 ## Remaining Mac models: phi4-mini and gemma4:e4b
 
+> Note, 2026-12-17: the `qwen3:4b` figures here come from a thinking-only build
+> (see "The 4B model build" below). They are harness checks, not results for
+> the 4B model now used.
+
 Measured 2026-12-14, Ollama 0.40.22, Mac 16 GB. Five saved prompts from the
 qwen3:4b one-day run (decisions 2, 8, 13, 18 and 23, first call of each), replayed
 with the run settings: reply schema as `format`, `num_predict` 400, `think`
@@ -635,6 +647,10 @@ the median, not tail estimates.
   and the biggest uncertainty: each extra 10 s per decision adds 8.4 h.
 
 ## Ablation arms and telemetry encodings
+
+> Note, 2026-12-17: the `qwen3:4b` figures here come from a thinking-only build
+> (see "The 4B model build" below). They are harness checks, not results for
+> the 4B model now used.
 
 Flags on `agent_runner` (passed through to the server where they apply):
 `--seed`, `--no-guardrail`, `--no-fallback`, `--encoding
@@ -727,6 +743,10 @@ The greedy run has no decision events; it logs 24 decisions in the window.
 These are single-seed, one-day checks of the plumbing, not comparisons.
 
 ## Review of the ablation arms: deviations and fixes
+
+> Note, 2026-12-17: the `qwen3:4b` figures here come from a thinking-only build
+> (see "The 4B model build" below). They are harness checks, not results for
+> the 4B model now used.
 
 - **Raw cells run at precision 1 only, with their own deadline.** The raw
   prompt is about 8k data tokens, and its evaluation alone took up to 191 s on
@@ -878,6 +898,10 @@ saved prompts would hit the same cache, so no replay was done.
   with no other model load on the machine.
 
 ## Sweep harness
+
+> Note, 2026-12-17: the `qwen3:4b` figures here come from a thinking-only build
+> (see "The 4B model build" below). They are harness checks, not results for
+> the 4B model now used.
 
 2026-12-14. `scripts/paper/sweep.py` turns `config/experiments.yaml` into run
 folders and `scripts/paper/aggregate.py` turns run folders into one CSV.
@@ -1040,3 +1064,38 @@ folders and `scripts/paper/aggregate.py` turns run folders into one CSV.
     missing, because CI installs only the base requirements.
   - The beats-greedy comparison is a one-off script run on the held-out windows; it
     is not part of the repository.
+
+## The 4B model build
+
+2026-12-17. The `qwen3:4b` tag (digest `359d7dd4bcda`) is Qwen3-4B-Thinking-2507:
+its GGUF header says so and its Ollama template always opens a `<think>` block,
+so `think: false` cannot turn reasoning off. In a native-mode run all 48
+decisions were cut off at the 400-token cap while reasoning in plain text. It is
+replaced by `qwen3:4b-q4_K_M` (header name "Qwen3 4B"), the original hybrid
+model of the same family as `qwen3:8b` and `qwen3:14b`. Sampling, reply schema
+and the reply cap are unchanged.
+
+Earlier figures for the echo under plain JSON mode, native mode, latency,
+deadlines, throughput, fault runs and outcome shares that name `qwen3:4b` come
+from the thinking-only build. They only show that the harness works.
+
+Model check, Ollama 0.40.22, five saved full-size prompts in structured mode and
+five native decisions per model (the native runs use the real tool loop, with
+tool results taken from saved states), 400-token cap, thinking off where the
+model has it:
+
+| Model | Digest | `think: false` in the template | Structured parsed / truncated | Native completed / truncated | Thinking text |
+|---|---|---|---|---|---|
+| `qwen3:4b-q4_K_M` | `2bfd38a7daaf4b1037efe517ccb73d1a3bbd4822cf89f1a82be1569050a114e0` | appends `/no_think` and an empty think block, on tool turns too | 5 of 5 / 0 | 5 of 5 / 0 | none |
+| `qwen2.5:3b-instruct` | `357c53fb659c5076de1d65ccb0b397446227b71a42be9d1603d46168015c9e4b` | not a thinking model | 5 of 5 / 0 | 5 of 5 / 0 | none |
+| `phi4-mini` | `78fad5d182a7c33065e153a5f8ba210754207ba9d91973f57dffa7f487363753` | not a thinking model | 5 of 5 / 0 | 0 of 5 / 3 | none |
+| `gemma4:e4b` | `eb2177adf7646d15faead94fdad6d3e170dc8015653418a3b7d5d52a6380be5b` | built-in renderer, not visible | 5 of 5 / 0 | 5 of 5 / 0 | none in a thinking field |
+
+- `phi4-mini` writes the tool calls out as text instead of calling them.
+- `gemma4:e4b` wrote a long analysis beside the final tool call in 2 of its 5
+  native decisions (1,089 and 1,288 characters, 348 and 384 tokens).
+- The new 4B under plain `format: json`, without the schema, returned a proper
+  decision on 6 of 6 prompts: no input echo.
+- `gemma4:e4b` gave valid replies in the earlier five-prompt measurement because
+  that replay set `think` false. The config did not, so the sweep ran it with
+  thinking on and every reply came back empty.

@@ -48,7 +48,7 @@ llm_agent:
   host: http://localhost:11434
   temperature: 0.2
   # Mac platform value, the same for every model: twice the slowest
-  # fault-free per-call p95 measured so far (qwen3:4b, 44.2 s) rounded up.
+  # fault-free per-call p95 measured when it was set (44.2 s) rounded up.
   # The structured handshake deadline (agent_runner STRUCTURED_TIMEOUT_S) is
   # longer so the runner's own fallback fires first.
   request_timeout_s: 90
@@ -62,7 +62,8 @@ llm_agent:
   models:
     # Qwen3 non-thinking settings from the vendor; greedy-like decoding
     # makes it repeat or echo its input.
-    qwen3:4b: {think: false, temperature: 0.7, top_p: 0.8, top_k: 20}
+    # qwen3:4b is a thinking-only build; this tag is the hybrid 4B.
+    qwen3:4b-q4_K_M: {think: false, temperature: 0.7, top_p: 0.8, top_k: 20}
     qwen3:8b: {think: false, temperature: 0.7, top_p: 0.8, top_k: 20}
     qwen3:14b: {think: false, temperature: 0.7, top_p: 0.8, top_k: 20}
     # Thinks by default and then spends the whole reply cap on reasoning.
