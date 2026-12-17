@@ -50,7 +50,7 @@ def test_full_scope_adds_to_core():
 def test_faults_pairs_every_condition_with_no_fallback():
     _, cells = counts(studies=["faults"])
     assert {c.arm for c in cells}.__len__() == 19
-    assert {c.subject for c in cells} == {"qwen3:4b"}
+    assert {c.subject for c in cells} == {"qwen3:4b-q4_K_M"}
     assert sum(c.flags.get("no-fallback", False) is True for c in cells) == 10 * 6
 
 
@@ -126,13 +126,13 @@ def test_estimate_prefers_measured_rates(tmp_path):
 
 def test_estimate_takes_rates_only_from_clean_rows(tmp_path):
     cells = sweep.expand(MATRIX, "core")
-    one = lambda study, arm: next(c for c in cells if c.study == study and c.subject == "qwen3:4b" and c.arm == arm)  # noqa: E731
+    one = lambda study, arm: next(c for c in cells if c.study == study and c.subject == "qwen3:4b-q4_K_M" and c.arm == arm)  # noqa: E731
     rows = [("benchmark", "full", 30), ("faults", "latency30", 90), ("native_tools", "native", 200),
             ("guardrail_ablation", "no_guardrail", 70), ("encoding", "toon-p1", 10), ("encoding", "raw-p1", 150)]
     runs = tmp_path / "runs.csv"
     runs.write_text("cell_id,study,model_or_controller,decisions,wall_s,s_per_decision,platform\n" + "".join(
-        f"{study}/x/{arm}/qwen3_4b/seed0,{study},qwen3:4b,48,1,{rate},mac\n" for study, arm, rate in rows))
-    assert sweep.measured_rates(runs) == {("qwen3:4b", False): 30, ("qwen3:4b", True): 150}
+        f"{study}/x/{arm}/qwen3_4b-q4_K_M/seed0,{study},qwen3:4b-q4_K_M,48,1,{rate},mac\n" for study, arm, rate in rows))
+    assert sweep.measured_rates(runs) == {("qwen3:4b-q4_K_M", False): 30, ("qwen3:4b-q4_K_M", True): 150}
     hrs = lambda c: sweep.estimate_hours([c], MATRIX, runs)  # noqa: E731
     over = MATRIX["planning"]["sim_overhead_s"]
     assert abs(hrs(one("benchmark", "full")) - (168 * 30 + over) / 3600) < 1e-9
@@ -208,7 +208,7 @@ def test_reference_rows_are_derived_from_the_benchmark_run(tmp_path, monkeypatch
         return {"total_kwh": 3.0}
 
     monkeypatch.setattr(aggregate.metrics, "paper_summary", stub)
-    cell = sweep.Cell("benchmark", "llm", "sinergym", "mixed", "winter", "full", "qwen3:4b", 0, 7, "mac")
+    cell = sweep.Cell("benchmark", "llm", "sinergym", "mixed", "winter", "full", "qwen3:4b-q4_K_M", 0, 7, "mac")
     d = tmp_path / cell.cell_id
     d.mkdir(parents=True)
     (d / "summary.json").write_text(json.dumps({"total_kwh": 9.0}))
@@ -229,14 +229,21 @@ def test_dry_run_prices_models_raw_and_injected_waits():
         c for c in cells.values() if c.study == study and c.subject == subject and (arm is None or c.arm == arm))
     none = Path("/nonexistent.csv")
     hrs = lambda c: sweep.estimate_hours([c], MATRIX, none)  # noqa: E731
-    slow, fast = one("benchmark", "qwen3:4b"), one("benchmark", "phi4-mini")
+    slow, fast = one("benchmark", "qwen3:4b-q4_K_M"), one("benchmark", "phi4-mini")
     assert hrs(slow) > hrs(fast)
-    rate = plan["mac_s_per_decision"]["qwen3:4b"]
+    rate = plan["mac_s_per_decision"]["qwen3:4b-q4_K_M"]
     assert abs(hrs(slow) - (168 * rate + plan["sim_overhead_s"]) / 3600) < 1e-9
-    assert hrs(one("encoding", "qwen3:4b", "raw-p1")) > 3 * hrs(one("encoding", "qwen3:4b", "toon-p1"))
+    assert hrs(one("encoding", "qwen3:4b-q4_K_M", "raw-p1")) > 3 * hrs(one("encoding", "qwen3:4b-q4_K_M", "toon-p1"))
     base = 72 * rate + plan["sim_overhead_s"]
-    assert abs(hrs(one("faults", "qwen3:4b", "latency30")) - (base + 72 * 30) / 3600) < 1e-9
-    assert abs(hrs(one("faults", "qwen3:4b", "timeout10")) - (base + 72 * 0.10 * MATRIX["s4_deadline_s"]) / 3600) < 1e-9
+    assert abs(hrs(one("faults", "qwen3:4b-q4_K_M", "latency30")) - (base + 72 * 30) / 3600) < 1e-9
+    assert abs(hrs(one("faults", "qwen3:4b-q4_K_M", "timeout10")) - (base + 72 * 0.10 * MATRIX["s4_deadline_s"]) / 3600) < 1e-9
+
+
+def test_reference_model_is_the_encoding_and_faults_model():
+    for name in aggregate.REFERENCE_STUDIES:
+        assert MATRIX["studies"][name]["models"]["core"] == [aggregate.REFERENCE_MODEL]
+    assert aggregate.REFERENCE_MODEL in MATRIX["studies"]["benchmark"]["models"]["core"]
+    assert aggregate.REFERENCE_MODEL in MATRIX["planning"]["mac_s_per_decision"]
 
 
 def test_aggregate_skips_quick_under_a_real_root(tmp_path):

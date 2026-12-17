@@ -175,7 +175,7 @@ def test_sampling_overrides_and_cap_reach_ollama():
 def test_qwen3_gets_vendor_sampling_and_others_do_not(monkeypatch):
     from abms import agent_runner
 
-    q3, _, _ = agent_runner.build_llm_agent({"model": "qwen3:4b"})
+    q3, _, _ = agent_runner.build_llm_agent({"model": "qwen3:4b-q4_K_M"})
     assert q3.think is False and q3.sampling == {"temperature": 0.7, "top_p": 0.8, "top_k": 20}
     q25, _, _ = agent_runner.build_llm_agent({"model": "qwen2.5:3b-instruct"})
     assert q25.sampling == {} and q25.options["temperature"] == 0.2

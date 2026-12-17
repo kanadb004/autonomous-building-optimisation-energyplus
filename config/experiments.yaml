@@ -7,7 +7,7 @@
 # A study with no `core` entry exists in `full` only.
 
 platforms:
-  mac: [qwen2.5:3b-instruct, qwen3:4b, phi4-mini, "gemma4:e4b"]
+  mac: [qwen2.5:3b-instruct, qwen3:4b-q4_K_M, phi4-mini, "gemma4:e4b"]
   colab: [qwen3:8b, llama3.1:8b, qwen3:14b]
   # Every non-LLM cell runs on the Mac.
 
@@ -16,17 +16,18 @@ windows_days:
   short: 3
 
 # Handshake deadline in seconds for the faults study: ceil(1.5 x the p95
-# per-decision latency of 475 fault-free qwen3:4b decisions on the Mac, 27.5 s).
+# per-decision latency of 475 fault-free decisions on the Mac, 27.5 s). That
+# was measured on an earlier 4B build and is to be measured again.
 # The sweep refuses real faults cells while it is null.
 s4_deadline_s: 42
 
 # Per-decision seconds for --dry-run, used until runs.csv has measured rates.
-# Mac figures are measured wall time per decision (qwen3:4b: second half of two
+# Mac figures are measured wall time per decision (4B, on an earlier build: second half of two
 # back-to-back 7-day runs; phi4-mini and qwen2.5: 2-day runs; gemma4: call
 # median). Raw prompts and Colab are planning values. A dropped decision costs one deadline (unset_deadline_s
 # until s4_deadline_s is set).
 planning:
-  mac_s_per_decision: {qwen2.5:3b-instruct: 11.9, qwen3:4b: 22.5, phi4-mini: 10.5, "gemma4:e4b": 25.0}
+  mac_s_per_decision: {qwen2.5:3b-instruct: 11.9, qwen3:4b-q4_K_M: 22.5, phi4-mini: 10.5, "gemma4:e4b": 25.0}
   colab_s_per_decision: 9
   raw_s_per_decision: 190
   native_calls: 3
@@ -56,7 +57,7 @@ studies:
     window: week
     seeds: {core: [0, 1, 2], full: [0, 1, 2, 3, 4]}
     models:
-      core: [qwen2.5:3b-instruct, qwen3:4b, phi4-mini, "gemma4:e4b", qwen3:8b, llama3.1:8b, qwen3:14b]
+      core: [qwen2.5:3b-instruct, qwen3:4b-q4_K_M, phi4-mini, "gemma4:e4b", qwen3:8b, llama3.1:8b, qwen3:14b]
     variants:
       - {arm: full, flags: {}}
 
@@ -68,12 +69,12 @@ studies:
     window: week
     seeds: {core: [0, 1, 2], full: [0, 1, 2, 3, 4]}
     models:
-      core: [qwen3:4b, qwen3:14b]
-      full: [qwen2.5:3b-instruct, qwen3:4b, phi4-mini, "gemma4:e4b", qwen3:8b, llama3.1:8b, qwen3:14b]
+      core: [qwen3:4b-q4_K_M, qwen3:14b]
+      full: [qwen2.5:3b-instruct, qwen3:4b-q4_K_M, phi4-mini, "gemma4:e4b", qwen3:8b, llama3.1:8b, qwen3:14b]
     variants:
       - {arm: no_guardrail, flags: {no-guardrail: true}}
 
-  # The default (json_pretty, full precision) is the benchmark's qwen3:4b mixed
+  # The default (json_pretty, full precision) is the benchmark's qwen3:4b-q4_K_M mixed
   # run summarised over its first 3 days, so it is not run again here. Raw runs
   # at precision 1 only.
   encoding:
@@ -84,8 +85,8 @@ studies:
     window: short
     seeds: {core: [0, 1, 2]}
     models:
-      core: [qwen3:4b]
-      full: [qwen3:4b, qwen3:8b]
+      core: [qwen3:4b-q4_K_M]
+      full: [qwen3:4b-q4_K_M, qwen3:8b]
     variants:
       - {arm: json_pretty-p1, flags: {encoding: json_pretty, precision: 1}}
       - {arm: json_compact-p0, flags: {encoding: json_compact}}
@@ -96,7 +97,7 @@ studies:
       - {arm: toon-p1, flags: {encoding: toon, precision: 1}}
       - {arm: raw-p1, flags: {encoding: raw, precision: 1}, raw: true}
 
-  # 19 conditions, all on qwen3:4b: nine faults with the fallback on, the same
+  # 19 conditions, all on qwen3:4b-q4_K_M: nine faults with the fallback on, the same
   # nine with it off, and a fault-free run with it off. `deadline` marks cells
   # that take s4_deadline_s.
   faults:
@@ -107,7 +108,7 @@ studies:
     window: short
     seeds: {core: [0, 1, 2]}
     models:
-      core: [qwen3:4b]
+      core: [qwen3:4b-q4_K_M]
     variants:
       - {arm: latency2, flags: {fault-latency-s: 2}, deadline: true}
       - {arm: latency5, flags: {fault-latency-s: 5}, deadline: true}
@@ -137,7 +138,7 @@ studies:
     window: short
     seeds: {core: [0, 1]}
     models:
-      core: [qwen2.5:3b-instruct, qwen3:4b, phi4-mini, "gemma4:e4b", qwen3:8b, llama3.1:8b, qwen3:14b]
+      core: [qwen2.5:3b-instruct, qwen3:4b-q4_K_M, phi4-mini, "gemma4:e4b", qwen3:8b, llama3.1:8b, qwen3:14b]
     variants:
       - {arm: native, flags: {mode: native}}
 
@@ -150,7 +151,7 @@ studies:
     window: week
     seeds: {full: [0, 1, 2]}
     models:
-      full: [qwen3:4b, qwen2.5:3b-instruct]
+      full: [qwen3:4b-q4_K_M, qwen2.5:3b-instruct]
     variants:
       - {arm: full, flags: {}}
 
