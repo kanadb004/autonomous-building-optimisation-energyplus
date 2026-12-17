@@ -96,8 +96,9 @@ studies:
       - {arm: toon-p1, flags: {encoding: toon, precision: 1}}
       - {arm: raw-p1, flags: {encoding: raw, precision: 1}, raw: true}
 
-  # 14 conditions, all on qwen3:4b. Fallback-off runs only where it can differ
-  # from fallback-on. `deadline` marks cells that take s4_deadline_s.
+  # 19 conditions, all on qwen3:4b: nine faults with the fallback on, the same
+  # nine with it off, and a fault-free run with it off. `deadline` marks cells
+  # that take s4_deadline_s.
   faults:
     kind: llm
     plant: sinergym
@@ -117,10 +118,15 @@ studies:
       - {arm: timeout20, flags: {fault-timeout-p: 0.20}, deadline: true}
       - {arm: malformed10, flags: {fault-malformed-p: 0.10}, deadline: true}
       - {arm: stale10, flags: {fault-stale-p: 0.10}, deadline: true}
+      - {arm: nofallback-latency2, flags: {fault-latency-s: 2, no-fallback: true}, deadline: true}
+      - {arm: nofallback-latency5, flags: {fault-latency-s: 5, no-fallback: true}, deadline: true}
+      - {arm: nofallback-latency10, flags: {fault-latency-s: 10, no-fallback: true}, deadline: true}
       - {arm: nofallback-latency30, flags: {fault-latency-s: 30, no-fallback: true}, deadline: true}
       - {arm: nofallback-timeout5, flags: {fault-timeout-p: 0.05, no-fallback: true}, deadline: true}
       - {arm: nofallback-timeout10, flags: {fault-timeout-p: 0.10, no-fallback: true}, deadline: true}
       - {arm: nofallback-timeout20, flags: {fault-timeout-p: 0.20, no-fallback: true}, deadline: true}
+      - {arm: nofallback-malformed10, flags: {fault-malformed-p: 0.10, no-fallback: true}, deadline: true}
+      - {arm: nofallback-stale10, flags: {fault-stale-p: 0.10, no-fallback: true}, deadline: true}
       - {arm: nofallback-control, flags: {no-fallback: true}, deadline: true}
 
   native_tools:
