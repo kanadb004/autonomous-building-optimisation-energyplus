@@ -27,7 +27,7 @@ def counts(scope="core", **kw):
 def test_core_runs_per_study():
     by_study, cells = counts()
     # The encoding study is 8 conditions: raw runs at precision 1 only.
-    assert by_study == {"baselines": 108, "benchmark": 126, "guardrail_ablation": 36, "encoding": 48, "faults": 84, "native_tools": 28}
+    assert by_study == {"baselines": 108, "benchmark": 126, "guardrail_ablation": 36, "encoding": 48, "faults": 114, "native_tools": 28}
     assert len(cells) == len({c.cell_id for c in cells})
 
 
@@ -37,7 +37,7 @@ def test_core_llm_decision_counts():
     for c in cells:
         if c.kind == "llm":
             decisions[c.study] += c.days * 24
-    assert decisions == {"benchmark": 21168, "guardrail_ablation": 6048, "encoding": 3456, "faults": 6048, "native_tools": 2016}
+    assert decisions == {"benchmark": 21168, "guardrail_ablation": 6048, "encoding": 3456, "faults": 8208, "native_tools": 2016}
 
 
 def test_full_scope_adds_to_core():
@@ -47,11 +47,11 @@ def test_full_scope_adds_to_core():
     assert by_study["plant_replication"] == 12 and by_study["baselines"] == 180 and by_study["guardrail_ablation"] == 210 and by_study["encoding"] == 96
 
 
-def test_faults_has_fourteen_conditions_on_qwen3_4b():
+def test_faults_pairs_every_condition_with_no_fallback():
     _, cells = counts(studies=["faults"])
-    assert {c.arm for c in cells}.__len__() == 14
+    assert {c.arm for c in cells}.__len__() == 19
     assert {c.subject for c in cells} == {"qwen3:4b"}
-    assert sum(c.flags.get("no-fallback", False) is True for c in cells) == 5 * 6
+    assert sum(c.flags.get("no-fallback", False) is True for c in cells) == 10 * 6
 
 
 def test_raw_cells_alone_carry_their_own_deadlines():
@@ -231,11 +231,12 @@ def test_dry_run_prices_models_raw_and_injected_waits():
     hrs = lambda c: sweep.estimate_hours([c], MATRIX, none)  # noqa: E731
     slow, fast = one("benchmark", "qwen3:4b"), one("benchmark", "phi4-mini")
     assert hrs(slow) > hrs(fast)
-    assert abs(hrs(slow) - (168 * 33.4 + plan["sim_overhead_s"]) / 3600) < 1e-9
+    rate = plan["mac_s_per_decision"]["qwen3:4b"]
+    assert abs(hrs(slow) - (168 * rate + plan["sim_overhead_s"]) / 3600) < 1e-9
     assert hrs(one("encoding", "qwen3:4b", "raw-p1")) > 3 * hrs(one("encoding", "qwen3:4b", "toon-p1"))
-    base = 72 * 33.4 + plan["sim_overhead_s"]
+    base = 72 * rate + plan["sim_overhead_s"]
     assert abs(hrs(one("faults", "qwen3:4b", "latency30")) - (base + 72 * 30) / 3600) < 1e-9
-    assert abs(hrs(one("faults", "qwen3:4b", "timeout10")) - (base + 72 * 0.10 * plan["unset_deadline_s"]) / 3600) < 1e-9
+    assert abs(hrs(one("faults", "qwen3:4b", "timeout10")) - (base + 72 * 0.10 * MATRIX["s4_deadline_s"]) / 3600) < 1e-9
 
 
 def test_aggregate_skips_quick_under_a_real_root(tmp_path):

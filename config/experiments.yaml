@@ -15,17 +15,18 @@ windows_days:
   week: 7
   short: 3
 
-# Handshake deadline in seconds for the faults study. Measure it from
-# fault-free pilot runs and set it before any faults cell runs; the sweep
-# refuses real faults cells while it is null.
-s4_deadline_s: null
+# Handshake deadline in seconds for the faults study: ceil(1.5 x the p95
+# per-decision latency of 475 fault-free qwen3:4b decisions on the Mac, 27.5 s).
+# The sweep refuses real faults cells while it is null.
+s4_deadline_s: 42
 
 # Per-decision seconds for --dry-run, used until runs.csv has measured rates.
-# Mac figures are measured call medians per model; raw prompts and Colab are
-# planning values. A dropped decision costs one deadline (unset_deadline_s
+# Mac figures are measured wall time per decision (qwen3:4b: second half of two
+# back-to-back 7-day runs; phi4-mini and qwen2.5: 2-day runs; gemma4: call
+# median). Raw prompts and Colab are planning values. A dropped decision costs one deadline (unset_deadline_s
 # until s4_deadline_s is set).
 planning:
-  mac_s_per_decision: {qwen2.5:3b-instruct: 18.6, qwen3:4b: 33.4, phi4-mini: 17.5, "gemma4:e4b": 25.0}
+  mac_s_per_decision: {qwen2.5:3b-instruct: 11.9, qwen3:4b: 22.5, phi4-mini: 10.5, "gemma4:e4b": 25.0}
   colab_s_per_decision: 9
   raw_s_per_decision: 190
   native_calls: 3
@@ -95,8 +96,9 @@ studies:
       - {arm: toon-p1, flags: {encoding: toon, precision: 1}}
       - {arm: raw-p1, flags: {encoding: raw, precision: 1}, raw: true}
 
-  # 14 conditions, all on qwen3:4b. Fallback-off runs only where it can differ
-  # from fallback-on. `deadline` marks cells that take s4_deadline_s.
+  # 19 conditions, all on qwen3:4b: nine faults with the fallback on, the same
+  # nine with it off, and a fault-free run with it off. `deadline` marks cells
+  # that take s4_deadline_s.
   faults:
     kind: llm
     plant: sinergym
@@ -116,10 +118,15 @@ studies:
       - {arm: timeout20, flags: {fault-timeout-p: 0.20}, deadline: true}
       - {arm: malformed10, flags: {fault-malformed-p: 0.10}, deadline: true}
       - {arm: stale10, flags: {fault-stale-p: 0.10}, deadline: true}
+      - {arm: nofallback-latency2, flags: {fault-latency-s: 2, no-fallback: true}, deadline: true}
+      - {arm: nofallback-latency5, flags: {fault-latency-s: 5, no-fallback: true}, deadline: true}
+      - {arm: nofallback-latency10, flags: {fault-latency-s: 10, no-fallback: true}, deadline: true}
       - {arm: nofallback-latency30, flags: {fault-latency-s: 30, no-fallback: true}, deadline: true}
       - {arm: nofallback-timeout5, flags: {fault-timeout-p: 0.05, no-fallback: true}, deadline: true}
       - {arm: nofallback-timeout10, flags: {fault-timeout-p: 0.10, no-fallback: true}, deadline: true}
       - {arm: nofallback-timeout20, flags: {fault-timeout-p: 0.20, no-fallback: true}, deadline: true}
+      - {arm: nofallback-malformed10, flags: {fault-malformed-p: 0.10, no-fallback: true}, deadline: true}
+      - {arm: nofallback-stale10, flags: {fault-stale-p: 0.10, no-fallback: true}, deadline: true}
       - {arm: nofallback-control, flags: {no-fallback: true}, deadline: true}
 
   native_tools:

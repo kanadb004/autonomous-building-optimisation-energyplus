@@ -847,6 +847,12 @@ where each fault lands, not to compare):
   latency 5 s, each with no-fallback against fallback-on on the same seed)
   verify the claim during the pilot; if the outcomes differ, the dropped cells
   are restored.
+- **All five restored.** The stale pair was identical. The latency 5 s pair was
+  identical for decisions 0-24. Decision 25 had the same prompt in both runs and
+  took 41.9 s with the injected wait, against the 42 s deadline: it missed with
+  the fallback on, and the runs diverged from there. Latency near the deadline
+  is not the same experiment in both arms, so every fault condition now runs
+  with the fallback both on and off (19 conditions).
 
 ### Per-call time in the latency run
 
