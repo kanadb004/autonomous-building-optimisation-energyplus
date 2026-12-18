@@ -50,9 +50,11 @@ _THINK_BLOCK = re.compile(r"<think>.*?(?:</think>|$)", re.S | re.I)
 
 def strip_think(text: str) -> tuple:
     """Remove <think>...</think> blocks (an unclosed one runs to the end).
-    Returns (clean_text, characters_removed)."""
-    clean = _THINK_BLOCK.sub("", text or "").strip()
-    return clean, len(text or "") - len(clean)
+    Returns (clean_text, characters inside the removed blocks); whitespace
+    trimmed around the text is not thinking."""
+    text = text or ""
+    removed = sum(len(m.group(0)) for m in _THINK_BLOCK.finditer(text))
+    return _THINK_BLOCK.sub("", text).strip(), removed
 
 
 class OllamaUnavailableError(RuntimeError):

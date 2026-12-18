@@ -7,6 +7,7 @@ import csv
 import json
 import math
 import re
+import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -32,13 +33,13 @@ def interval_minutes(rows: list) -> float:
     """Timestep length from the first two timestamps. Falls back to the
     default if there aren't enough rows, and says so."""
     if len(rows) < 2:
-        print(f"[metrics] interval_minutes: {len(rows)} row(s), defaulting to {DEFAULT_INTERVAL_MINUTES} min")
+        print(f"[metrics] interval_minutes: {len(rows)} row(s), defaulting to {DEFAULT_INTERVAL_MINUTES} min", file=sys.stderr)
         return DEFAULT_INTERVAL_MINUTES
     t0 = datetime.fromisoformat(rows[0]["timestamp"])
     t1 = datetime.fromisoformat(rows[1]["timestamp"])
     delta = (t1 - t0).total_seconds() / 60.0
     if delta <= 0:
-        print(f"[metrics] interval_minutes: non-positive delta ({delta}), defaulting to {DEFAULT_INTERVAL_MINUTES} min")
+        print(f"[metrics] interval_minutes: non-positive delta ({delta}), defaulting to {DEFAULT_INTERVAL_MINUTES} min", file=sys.stderr)
         return DEFAULT_INTERVAL_MINUTES
     return delta
 
@@ -500,6 +501,25 @@ def _pct(n: int, d: int) -> float:
     return 100.0 * n / d if d else 0.0
 
 
+def own_change_pct(all_entries: list, events_by_time: dict, window: tuple) -> float:
+    """Share of model-sourced decisions in the window whose request differs
+    from the setpoints applied when the decision was asked (the previous
+    decision's applied pair). The first decision of a run has no such pair and
+    is left out, as are entries without both pairs."""
+    asked = changed = 0
+    for prev, cur in zip(all_entries, all_entries[1:]):
+        event = events_by_time.get(cur["timestamp"])
+        if not (event and event.get("source") in LLM_SOURCES and _in_window(cur["timestamp"], window)):
+            continue
+        before, request = prev.get("applied"), cur.get("requested")
+        if not before or not request:
+            continue
+        asked += 1
+        if any(abs(float(request[k]) - float(before[k])) > 1e-6 for k in ("heating_c", "cooling_c")):
+            changed += 1
+    return _pct(changed, asked)
+
+
 def decision_metrics(run_dir, interval_min: float, window_start=None, window_days=None) -> dict:
     """Decision-level metrics from decisions.jsonl and agent_events.jsonl.
 
@@ -513,7 +533,8 @@ def decision_metrics(run_dir, interval_min: float, window_start=None, window_day
     """
     run_dir = Path(run_dir)
     window = resolve_window(run_dir, window_start, window_days)
-    entries = [d for d in _read_jsonl(run_dir / "decisions.jsonl") if _in_window(d["timestamp"], window)]
+    all_entries = _read_jsonl(run_dir / "decisions.jsonl")
+    entries = [d for d in all_entries if _in_window(d["timestamp"], window)]
     events = [
         e for e in _read_jsonl(run_dir / "agent_events.jsonl") if "sim_datetime" in e and _in_window(e["sim_datetime"], window)
     ]
@@ -579,6 +600,7 @@ def decision_metrics(run_dir, interval_min: float, window_start=None, window_day
         **{f"outcome_{k}_pct": _pct(outcomes.count(k), n) for k in OUTCOMES},
         "native_error_kinds": kinds,
         "schema_rejected_decisions": sum(1 for e in events if e.get("schema_rejected")),
+        "own_change_pct": own_change_pct(all_entries, by_time, window),
         "autonomy_rate_pct": _pct(sum(1 for d, e in pairs if is_autonomous(d, e)), n),
         "fallbacks": {"l1_repair": l1, "l2_runner": l2, "l3_deadline": l3, "native_to_structured": switched},
         "time_in_fallback_min": (l2 + l3) * interval_min,
