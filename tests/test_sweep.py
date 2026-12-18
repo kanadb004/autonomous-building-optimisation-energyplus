@@ -341,3 +341,11 @@ def test_aggregate_row_carries_throughput_and_power(tmp_path):
     assert (row["prefill_tokens_per_s"], row["power_source"], row["low_power_mode"]) == (161.0, "ac", False)
     fake_cell(tmp_path, "benchmark", 1)
     assert aggregate.collect(tmp_path, allow_fake=True)[1]["power_source"] is None
+
+
+def test_aggregate_row_carries_own_change_pct(tmp_path):
+    cell = fake_cell(tmp_path, "benchmark", 0)
+    path = tmp_path / cell.cell_id / "summary.json"
+    path.write_text(json.dumps({"decisions": {"fake_run": False, "own_change_pct": 27.5}}))
+    (row,) = aggregate.collect(tmp_path)
+    assert row["decisions_own_change_pct"] == 27.5
