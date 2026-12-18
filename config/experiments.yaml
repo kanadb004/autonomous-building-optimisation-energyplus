@@ -15,16 +15,22 @@ windows_days:
   week: 7
   short: 3
 
-# Handshake deadline in seconds for the faults study: ceil(1.5 x the p95
-# per-decision latency of 428 fault-free decisions on the Mac, 16.4 s).
-# The sweep refuses real faults cells while it is null.
-s4_deadline_s: 25
+# Handshake deadline in seconds for the faults study, per model:
+# ceil(1.5 x the p95 per-decision latency of its fault-free decisions on the Mac).
+# qwen3:4b-q4_K_M: 428 decisions, p95 16.4 s. phi4-mini: 98 decisions, p95 11.3 s.
+# The sweep refuses real faults cells for a model without one.
+s4_deadline_s: {qwen3:4b-q4_K_M: 25, phi4-mini: 17}
+
+# The faults study's near-deadline latency in seconds, per model:
+# round(deadline - median fault-free per-decision time), moved only until 20-80%
+# of the decisions are late (chosen on the late share, never on energy or comfort).
+s4_near_latency_s: {qwen3:4b-q4_K_M: 14, phi4-mini: 7}
 
 # Per-decision seconds for --dry-run, used until runs.csv has measured rates.
 # Mac figures are measured wall time per decision (4B: two back-to-back 7-day
 # runs; gemma4, phi4-mini, qwen2.5 and raw: 2-day runs). Colab is a planning
-# value. A dropped decision costs one deadline (unset_deadline_s until
-# s4_deadline_s is set).
+# value. A dropped decision costs one deadline (unset_deadline_s for a model
+# without one).
 planning:
   mac_s_per_decision: {qwen2.5:3b-instruct: 11.9, qwen3:4b-q4_K_M: 16.5, phi4-mini: 10.5, "gemma4:e4b": 13.1}
   colab_s_per_decision: 9
@@ -84,8 +90,8 @@ studies:
     window: short
     seeds: {core: [0, 1, 2]}
     models:
-      core: [qwen3:4b-q4_K_M]
-      full: [qwen3:4b-q4_K_M, qwen3:8b]
+      core: [qwen3:4b-q4_K_M, phi4-mini]
+      full: [qwen3:4b-q4_K_M, phi4-mini, qwen3:8b]
     variants:
       - {arm: json_pretty-p1, flags: {encoding: json_pretty, precision: 1}}
       - {arm: json_compact-p0, flags: {encoding: json_compact}}
@@ -96,9 +102,10 @@ studies:
       - {arm: toon-p1, flags: {encoding: toon, precision: 1}}
       - {arm: raw-p1, flags: {encoding: raw, precision: 1}, raw: true}
 
-  # 21 conditions, all on qwen3:4b-q4_K_M: ten faults with the fallback on, the same
-  # ten with it off, and a fault-free run with it off. `deadline` marks cells
-  # that take s4_deadline_s.
+  # 21 conditions on qwen3:4b-q4_K_M and phi4-mini: ten faults with the fallback
+  # on, the same ten with it off, and a fault-free run with it off. `deadline`
+  # marks cells that take the model's s4_deadline_s; `near` takes the model's
+  # s4_near_latency_s as its latency.
   faults:
     kind: llm
     plant: sinergym
@@ -107,12 +114,12 @@ studies:
     window: short
     seeds: {core: [0, 1, 2]}
     models:
-      core: [qwen3:4b-q4_K_M]
+      core: [qwen3:4b-q4_K_M, phi4-mini]
     variants:
       - {arm: latency2, flags: {fault-latency-s: 2}, deadline: true}
       - {arm: latency5, flags: {fault-latency-s: 5}, deadline: true}
       - {arm: latency10, flags: {fault-latency-s: 10}, deadline: true}
-      - {arm: latency14, flags: {fault-latency-s: 14}, deadline: true}
+      - {arm: latency-near, flags: {}, near: true, deadline: true}
       - {arm: latency30, flags: {fault-latency-s: 30}, deadline: true}
       - {arm: timeout5, flags: {fault-timeout-p: 0.05}, deadline: true}
       - {arm: timeout10, flags: {fault-timeout-p: 0.10}, deadline: true}
@@ -122,7 +129,7 @@ studies:
       - {arm: nofallback-latency2, flags: {fault-latency-s: 2, no-fallback: true}, deadline: true}
       - {arm: nofallback-latency5, flags: {fault-latency-s: 5, no-fallback: true}, deadline: true}
       - {arm: nofallback-latency10, flags: {fault-latency-s: 10, no-fallback: true}, deadline: true}
-      - {arm: nofallback-latency14, flags: {fault-latency-s: 14, no-fallback: true}, deadline: true}
+      - {arm: nofallback-latency-near, flags: {no-fallback: true}, near: true, deadline: true}
       - {arm: nofallback-latency30, flags: {fault-latency-s: 30, no-fallback: true}, deadline: true}
       - {arm: nofallback-timeout5, flags: {fault-timeout-p: 0.05, no-fallback: true}, deadline: true}
       - {arm: nofallback-timeout10, flags: {fault-timeout-p: 0.10, no-fallback: true}, deadline: true}

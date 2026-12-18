@@ -27,7 +27,7 @@ def counts(scope="core", **kw):
 def test_core_runs_per_study():
     by_study, cells = counts()
     # The encoding study is 8 conditions: raw runs at precision 1 only.
-    assert by_study == {"baselines": 108, "benchmark": 126, "guardrail_ablation": 36, "encoding": 48, "faults": 126, "native_tools": 28}
+    assert by_study == {"baselines": 108, "benchmark": 126, "guardrail_ablation": 36, "encoding": 96, "faults": 252, "native_tools": 28}
     assert len(cells) == len({c.cell_id for c in cells})
 
 
@@ -37,21 +37,39 @@ def test_core_llm_decision_counts():
     for c in cells:
         if c.kind == "llm":
             decisions[c.study] += c.days * 24
-    assert decisions == {"benchmark": 21168, "guardrail_ablation": 6048, "encoding": 3456, "faults": 9072, "native_tools": 2016}
+    assert decisions == {"benchmark": 21168, "guardrail_ablation": 6048, "encoding": 6912, "faults": 18144, "native_tools": 2016}
 
 
 def test_full_scope_adds_to_core():
     by_study, cells = counts("full")
     ids_core = {c.cell_id for c in sweep.expand(MATRIX, "core")}
     assert ids_core < {c.cell_id for c in cells}
-    assert by_study["plant_replication"] == 12 and by_study["baselines"] == 180 and by_study["guardrail_ablation"] == 210 and by_study["encoding"] == 96
+    assert by_study["plant_replication"] == 12 and by_study["baselines"] == 180 and by_study["guardrail_ablation"] == 210 and by_study["encoding"] == 144
 
 
 def test_faults_pairs_every_condition_with_no_fallback():
     _, cells = counts(studies=["faults"])
     assert {c.arm for c in cells}.__len__() == 21
-    assert {c.subject for c in cells} == {"qwen3:4b-q4_K_M"}
-    assert sum(c.flags.get("no-fallback", False) is True for c in cells) == 11 * 6
+    assert {c.subject for c in cells} == {"qwen3:4b-q4_K_M", "phi4-mini"}
+    assert sum(c.flags.get("no-fallback", False) is True for c in cells) == 11 * 6 * 2
+
+
+def test_near_deadline_latency_and_deadline_come_from_the_cells_own_model():
+    _, cells = counts(studies=["faults"])
+    for model, latency, deadline in (("qwen3:4b-q4_K_M", 14, 25), ("phi4-mini", MATRIX["s4_near_latency_s"]["phi4-mini"], 17)):
+        near = [c for c in cells if c.subject == model and "near" in c.arm]
+        assert len(near) == 2 * 2 * 3 and {c.flags["fault-latency-s"] for c in near} == {latency}
+        assert sweep.deadline_s(MATRIX, model) == deadline
+    # The near-deadline level sits below its own model's deadline.
+    assert all(MATRIX["s4_near_latency_s"][m] < sweep.deadline_s(MATRIX, m) for m in MATRIX["s4_near_latency_s"])
+    assert all(c.deadline for c in cells)
+
+
+def test_faults_wait_is_priced_with_the_models_deadline():
+    cells = {(c.subject, c.arm): c for c in sweep.expand(MATRIX, "core", ["faults"])}
+    long_wait = cells[("phi4-mini", "latency30")]
+    assert sweep.injected_wait_s(long_wait, MATRIX) == 72 * 17
+    assert sweep.injected_wait_s(cells[("qwen3:4b-q4_K_M", "latency30")], MATRIX) == 72 * 25
 
 
 def test_raw_cells_alone_carry_their_own_deadlines():
@@ -200,26 +218,32 @@ def test_accepted_shas_default_is_read_from_the_matrix():
     assert aggregate.accepted_shas() == set()
 
 
-def test_reference_rows_are_derived_from_the_benchmark_run(tmp_path, monkeypatch):
-    seen = {}
+def test_reference_rows_are_derived_for_every_model_of_the_two_studies(tmp_path, monkeypatch):
+    seen = []
 
     def stub(run_dir, bands, threshold, **kw):
-        seen.update(kw, run_dir=run_dir)
+        seen.append((kw["window_days"], run_dir))
         return {"total_kwh": 3.0}
 
     monkeypatch.setattr(aggregate.metrics, "paper_summary", stub)
-    cell = sweep.Cell("benchmark", "llm", "sinergym", "mixed", "winter", "full", "qwen3:4b-q4_K_M", 0, 7, "mac")
-    d = tmp_path / cell.cell_id
-    d.mkdir(parents=True)
-    (d / "summary.json").write_text(json.dumps({"total_kwh": 9.0}))
-    (d / "manifest.json").write_text(json.dumps({"cell": sweep.asdict(cell), "cell_id": cell.cell_id, "git_sha": "aaa"}))
+    made = {}
+    for model in ("qwen3:4b-q4_K_M", "phi4-mini", "qwen2.5:3b-instruct"):
+        cell = sweep.Cell("benchmark", "llm", "sinergym", "mixed", "winter", "full", model, 0, 7, "mac")
+        d = tmp_path / cell.cell_id
+        d.mkdir(parents=True)
+        (d / "summary.json").write_text(json.dumps({"total_kwh": 9.0}))
+        (d / "manifest.json").write_text(json.dumps({"cell": sweep.asdict(cell), "cell_id": cell.cell_id, "git_sha": "aaa"}))
+        made[model] = cell
     rows = aggregate.collect(tmp_path)
     derived = [r for r in rows if r["derived"]]
-    assert seen["window_days"] == 3 and seen["run_dir"] == d
-    assert sorted(r["study"] for r in derived) == ["encoding", "faults"]
-    assert all(r["derived_from"] == cell.cell_id and r["days"] == 3 and r["total_kwh"] == 3.0 for r in derived)
-    assert len({r["cell_id"] for r in rows}) == 3
-    assert [r["total_kwh"] for r in rows if not r["derived"]] == [9.0]
+    # The two study models get a reference in both studies; the third model in neither.
+    assert sorted((r["study"], r["subject"]) for r in derived) == sorted(
+        (study, model) for study in ("encoding", "faults") for model in ("qwen3:4b-q4_K_M", "phi4-mini"))
+    assert all(window == 3 for window, _ in seen) and len(seen) == 2
+    for r in derived:
+        assert r["derived_from"] == made[r["subject"]].cell_id and r["days"] == 3 and r["total_kwh"] == 3.0
+    assert len({r["cell_id"] for r in rows}) == len(rows) == 7
+    assert [r["total_kwh"] for r in rows if not r["derived"]] == [9.0] * 3
 
 
 def test_dry_run_prices_models_raw_and_injected_waits():
@@ -235,15 +259,17 @@ def test_dry_run_prices_models_raw_and_injected_waits():
     assert abs(hrs(slow) - (168 * rate + plan["sim_overhead_s"]) / 3600) < 1e-9
     assert hrs(one("encoding", "qwen3:4b-q4_K_M", "raw-p1")) > 3 * hrs(one("encoding", "qwen3:4b-q4_K_M", "toon-p1"))
     base = 72 * rate + plan["sim_overhead_s"]
-    assert abs(hrs(one("faults", "qwen3:4b-q4_K_M", "latency30")) - (base + 72 * min(30, MATRIX["s4_deadline_s"])) / 3600) < 1e-9
-    assert abs(hrs(one("faults", "qwen3:4b-q4_K_M", "timeout10")) - (base + 72 * 0.10 * MATRIX["s4_deadline_s"]) / 3600) < 1e-9
+    assert abs(hrs(one("faults", "qwen3:4b-q4_K_M", "latency30")) - (base + 72 * min(30, MATRIX["s4_deadline_s"]["qwen3:4b-q4_K_M"])) / 3600) < 1e-9
+    assert abs(hrs(one("faults", "qwen3:4b-q4_K_M", "timeout10")) - (base + 72 * 0.10 * MATRIX["s4_deadline_s"]["qwen3:4b-q4_K_M"]) / 3600) < 1e-9
 
 
-def test_reference_model_is_the_encoding_and_faults_model():
+def test_reference_models_are_in_the_benchmark_and_the_planning_rates():
     for name in aggregate.REFERENCE_STUDIES:
-        assert MATRIX["studies"][name]["models"]["core"] == [aggregate.REFERENCE_MODEL]
-    assert aggregate.REFERENCE_MODEL in MATRIX["studies"]["benchmark"]["models"]["core"]
-    assert aggregate.REFERENCE_MODEL in MATRIX["planning"]["mac_s_per_decision"]
+        models = MATRIX["studies"][name]["models"]["core"]
+        assert models == ["qwen3:4b-q4_K_M", "phi4-mini"]
+        assert set(models) <= set(MATRIX["studies"]["benchmark"]["models"]["core"])
+        assert set(models) <= set(MATRIX["planning"]["mac_s_per_decision"])
+    assert set(MATRIX["s4_deadline_s"]) == set(MATRIX["s4_near_latency_s"]) == set(MATRIX["studies"]["faults"]["models"]["core"])
 
 
 def test_aggregate_skips_quick_under_a_real_root(tmp_path):
