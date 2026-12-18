@@ -1170,7 +1170,7 @@ pilot showed why that was not enough.
   | cell | kWh | K.h | decisions late | own changes |
   |---|---|---|---|---|
   | latency 7 s, fallback on | 189.0 | 23.8 | 20 / 48 | 28% |
-  | latency 7 s, fallback off | 178.7 | 53.4 | 39 / 48 | 100% of those asked |
+  | latency 7 s, fallback off | 178.7 | 53.4 | 39 / 48 | 100% |
   | latency 30 s, fallback on | 260.4 | 20.3 | 48 / 48 | 15% |
   | toon, precision 1 | 212.9 | 13.5 | 0 / 48 | 64% |
 
