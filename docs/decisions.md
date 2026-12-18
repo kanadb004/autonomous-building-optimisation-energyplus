@@ -1130,3 +1130,51 @@ model has it:
   42 of 50 decisions, nights included. So holding the last setpoints after a
   missed deadline can give the same energy and comfort as no fault, and both
   encodings tried chose the same setpoints at every step.
+
+## phi4-mini in the encoding and faults studies
+
+2026-12-19. Added after the pilot, not before it. The encoding and faults
+studies were registered with the 4B model alone; phi4-mini was added once the
+pilot showed why that was not enough.
+
+- **The 4B finding.** `qwen3:4b-q4_K_M` repeats its current setpoints: 167 of 168
+  decisions in the 7-day mixed winter run, and 49 of 49 in each 2-day cell. The
+  20/26 C it holds through the day comes from the guardrail's occupied floor;
+  with the guardrail off it keeps the reset 12.8/30 C for the whole run. In
+  winter its cooling setpoint stays at 26 C, above the 23.5 C comfort ceiling
+  but inside the 26 C envelope, so its winter K.h is overheating. The prompt is
+  the same for every model and is not changed. Other models do change setpoints
+  (own changes, out of 49: gemma4:e4b 13-15, phi4-mini 11-26, qwen2.5 3-12).
+- **Why a second model.** With the 4B alone, an encoding or a fault cannot move
+  energy or comfort unless it changes what the guardrail or the fallback applies.
+  About 84 h of the encoding and faults sweeps would measure a model that does
+  not act. The 4B stays in both studies as registered.
+- **Selection rule** (fixed from the pilot, ignores energy and comfort): own
+  setpoint changes in at least 10% of fault-free pilot decisions in each season,
+  100% structured parse, then the lowest p50. phi4-mini: 22% (winter) and 53%
+  (summer), p50 10.3 s. gemma4:e4b also qualified but is slower (11.5 s);
+  qwen2.5:3b-instruct failed (6% in summer).
+- **Deadline.** `ceil(1.5 x 11.3) = 17 s`: 11.3 s is the per-decision p95 of 98
+  warm fault-free phi4-mini decisions (two 2-day cells, `pilot/quick`). The 4B
+  keeps 25 s. Deadlines and near-deadline latencies are per model in the matrix;
+  the sweep gives each cell its own model's deadline, in the run and in the
+  dry-run waits.
+- **Near-deadline latency.** `round(17 - 10.3)`, 10.3 s being the median
+  fault-free decision time: L = 7 s. The 4B keeps 14 s.
+- **Late share at L = 7** (fallback on, mixed winter, seed 0, 2 days): 20 of 48
+  decisions fell back for lateness (42%), inside 20-80%, so the first rule step
+  stands and L was not moved. The same level with the fallback off: 39 of 48
+  (81%) had no decision by the deadline.
+- **Pilot cells** (phi4-mini, mixed winter, 2 days): 
+
+  | cell | kWh | K.h | decisions late | own changes |
+  |---|---|---|---|---|
+  | latency 7 s, fallback on | 189.0 | 23.8 | 20 / 48 | 28% |
+  | latency 7 s, fallback off | 178.7 | 53.4 | 39 / 48 | 100% of those asked |
+  | latency 30 s, fallback on | 260.4 | 20.3 | 48 / 48 | 15% |
+  | toon, precision 1 | 212.9 | 13.5 | 0 / 48 | 64% |
+
+  A single seed and window each: they check the setup, not effects.
+- **Counts.** Encoding 2 x 8 x 6 x 72 = 6,912 decisions (96 runs); faults
+  2 x 21 x 6 x 72 = 18,144 (252 runs). The fault-free reference rows are derived
+  for every model of the two studies from its benchmark mixed runs.
