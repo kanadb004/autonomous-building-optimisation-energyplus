@@ -96,6 +96,11 @@ def load_matrix(path=MATRIX_PATH) -> dict:
     return yaml.safe_load(Path(path).read_text())
 
 
+def deadline_s(matrix: dict, subject: str):
+    """The model's faults deadline in seconds, or None when it has none."""
+    return matrix["s4_deadline_s"].get(subject)
+
+
 def expand(matrix: dict, scope: str = "core", studies=None, platform=None, shard=None, prefixes=None) -> list:
     """Cells of the chosen scope (full includes core), sorted by id, filtered, then
     one shard i/n of what is left."""
@@ -121,10 +126,13 @@ def expand(matrix: dict, scope: str = "core", studies=None, platform=None, shard
                     if variant.get("raw"):
                         flags.update(matrix["raw_flags"])
                     for subject in subjects:
+                        subject_flags = dict(flags)
+                        if variant.get("near"):
+                            subject_flags["fault-latency-s"] = matrix["s4_near_latency_s"][subject]
                         where = "colab" if subject in on_colab else "mac"
                         for seed in seeds:
                             cell = Cell(name, st["kind"], st["plant"], climate, season, variant["arm"], subject, seed,
-                                        matrix["windows_days"][st["window"]], where, flags, bool(variant.get("deadline")))
+                                        matrix["windows_days"][st["window"]], where, subject_flags, bool(variant.get("deadline")))
                             cells[cell.cell_id] = cell
     chosen = [c for _, c in sorted(cells.items()) if not platform or c.platform == platform]
     if prefixes:
@@ -138,7 +146,7 @@ def expand(matrix: dict, scope: str = "core", studies=None, platform=None, shard
 def injected_wait_s(cell: Cell, matrix: dict) -> float:
     """Seconds the fault injection adds: a latency wait per decision, a full
     deadline per dropped decision."""
-    deadline = matrix["s4_deadline_s"] or matrix["planning"]["unset_deadline_s"]
+    deadline = deadline_s(matrix, cell.subject) or matrix["planning"]["unset_deadline_s"]
     n = cell.days * 24
     latency = min(float(cell.flags.get("fault-latency-s", 0)), deadline)
     return n * latency + n * float(cell.flags.get("fault-timeout-p", 0)) * deadline
@@ -281,7 +289,7 @@ def run_cell(cell: Cell, cell_dir: Path, matrix: dict, fake: bool) -> dict:
             argv += ["--idf", str(idf), "--epw", str(orchestrator.DEFAULT_EPW)]
         flags = dict(cell.flags)
         if cell.deadline and not fake:
-            flags["timeout-s"] = matrix["s4_deadline_s"]
+            flags["timeout-s"] = deadline_s(matrix, cell.subject)
         for key, value in flags.items():
             argv += [f"--{key}"] if value is True else [f"--{key}", str(value)]
         argv += ["--fake-llm"] if fake else ["--model", cell.subject]
@@ -359,8 +367,9 @@ def main(argv=None) -> int:
     git = git_state()
     if git["dirty"] and not args.quick:
         p.error("the working tree is dirty; commit first (--quick may run dirty)")
-    if not args.fake_llm and any(c.deadline for c in cells) and matrix["s4_deadline_s"] is None:
-        p.error("s4_deadline_s is not set in the matrix; measure it from pilot runs before any faults cell runs")
+    unset = sorted({c.subject for c in cells if c.deadline and deadline_s(matrix, c.subject) is None})
+    if not args.fake_llm and unset:
+        p.error(f"s4_deadline_s has no value for {', '.join(unset)}; measure it from pilot runs before any faults cell runs")
     todo = [c for c in cells if not (root / c.cell_id / "summary.json").exists()]
     versions = tool_versions({c.subject for c in todo if c.kind == "llm"}) if todo and not args.fake_llm else {}
     done = failed = 0

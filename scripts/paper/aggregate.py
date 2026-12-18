@@ -8,8 +8,8 @@ manifest, and on any run made with the fake model (unless --allow-fake, which th
 quick end-to-end test uses).
 
 The default-prompt reference for the encoding and faults studies is not run again:
-it is derived from the benchmark's mixed runs of REFERENCE_MODEL (the model of
-those two studies) over their first 3 days and marked derived.
+for every model of those studies it is derived from the benchmark's mixed runs of
+that model over their first 3 days and marked derived.
 """
 
 import argparse
@@ -29,7 +29,6 @@ from abms import config, metrics  # noqa: E402
 # part of them.
 SKIP_DIRS = ("tune", "rl", "rl_smoke", "pilot")
 REFERENCE_DAYS = 3
-REFERENCE_MODEL = "qwen3:4b-q4_K_M"
 REFERENCE_STUDIES = ("encoding", "faults")
 CELL_KEYS = ("cell_id", "study", "plant", "climate", "season", "arm", "subject", "seed", "days", "platform")
 META_KEYS = ("git_sha", "dirty", "host_class", "started", "ended", "wall_s", "python", "energyplus", "sinergym", "ollama",
@@ -54,15 +53,20 @@ def accepted_shas(path=REPO_ROOT / "config" / "experiments.yaml") -> set:
     return {e["sha"] for e in (yaml.safe_load(Path(path).read_text()).get("accepted_shas") or [])}
 
 
-def reference_rows(row: dict, run_dir: Path) -> list:
-    """The default-prompt cell for the encoding and faults studies, from a
-    benchmark run summarised over its first REFERENCE_DAYS days."""
+def reference_studies(subject: str, matrix: dict) -> list:
+    """The reference studies whose core models include this model."""
+    return [s for s in REFERENCE_STUDIES if subject in matrix["studies"][s]["models"]["core"]]
+
+
+def reference_rows(row: dict, run_dir: Path, studies) -> list:
+    """The default-prompt cell for each of the given studies, from a benchmark
+    run summarised over its first REFERENCE_DAYS days."""
     paper = config.load()["paper"]
     summary = metrics.paper_summary(
         run_dir, paper["comfort_bands"], paper["peak_demand_kw_threshold_by_climate"][row["climate"]], window_days=REFERENCE_DAYS
     )
     out = []
-    for study in REFERENCE_STUDIES:
+    for study in studies:
         ref = {**row, "study": study, "arm": "default_reference", "days": REFERENCE_DAYS, "derived": True, "derived_from": row["cell_id"]}
         ref["cell_id"] = f"{study}/{row['cell_id'].split('/', 1)[1].replace('/full/', '/default_reference/')}"
         ref.update(flatten(summary))
@@ -103,8 +107,11 @@ def collect(root: Path, allow_fake: bool = False, accepted=None) -> list:
         if unlisted:
             raise SystemExit(f"{study}: runs from git SHAs {', '.join(x[:8] for x in unlisted)} besides {main[:8]} "
                              "that are not in accepted_shas; re-run those cells or list the SHA with its tag")
-    for row in [r for r in rows if r["study"] == "benchmark" and r["subject"] == REFERENCE_MODEL and r["climate"] == "mixed" and r["arm"] == "full"]:
-        rows.extend(reference_rows(row, dirs[row["cell_id"]]))
+    matrix = yaml.safe_load((REPO_ROOT / "config" / "experiments.yaml").read_text())
+    for row in [r for r in rows if r["study"] == "benchmark" and r["climate"] == "mixed" and r["arm"] == "full"]:
+        studies = reference_studies(row["subject"], matrix)
+        if studies:
+            rows.extend(reference_rows(row, dirs[row["cell_id"]], studies))
     return rows
 
 
