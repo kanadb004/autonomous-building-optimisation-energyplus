@@ -101,7 +101,7 @@ def test_think_blocks_stripped_before_parsing_and_counted():
     agent = make_agent([reply])
     decision = agent.propose(STATE, {}, {})
     assert decision.heating_c == 21.0
-    assert agent.last_stats["think_chars"] == len(reply) - len(GOOD)
+    assert agent.last_stats["think_chars"] == len("<think>let me reason about it</think>")
     assert agent.last_stats["repair_used"] is False
 
 
@@ -284,3 +284,11 @@ def test_unload_when_the_resident_list_is_unavailable_still_unloads_own_model():
     agent._client.ps = lambda: (_ for _ in ()).throw(ConnectionError("down"))
     agent.warmup()
     assert agent.unloaded == {"models": ["m"], "failed": []}
+
+
+def test_whitespace_is_not_counted_as_thinking():
+    from abms.controllers.llm_agent import strip_think
+
+    assert strip_think(f"\n  {GOOD}\n\n") == (GOOD, 0)
+    assert strip_think("<think>ab</think>\n\nx\n") == ("x", len("<think>ab</think>"))
+    assert strip_think("<think>never ends") == ("", len("<think>never ends"))

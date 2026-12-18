@@ -242,6 +242,30 @@ def test_decision_metrics_counts(tmp_path):
     assert m["failures_per_1000"]["malformed_call"] == pytest.approx(250.0)
 
 
+def test_own_change_compares_request_with_previous_applied(tmp_path):
+    t = lambda h: f"2020-01-14T{h:02d}:00:00"  # noqa: E731
+
+    def step(h, req, app, **kw):
+        d = entry(t(h))
+        d.update(requested={"heating_c": req[0], "cooling_c": req[1]}, applied={"heating_c": app[0], "cooling_c": app[1]})
+        return d, event(t(h), **kw)
+
+    pairs = [
+        step(0, (12.8, 40.0), (12.8, 30.0)),  # first decision: no earlier pair, left out
+        step(1, (12.8, 30.0), (12.8, 30.0)),  # repeats what was applied after the clamp
+        step(2, (21.0, 30.0), (21.0, 30.0)),  # own change
+        step(3, (21.0, 30.0), (21.0, 30.0)),  # repeat
+        step(4, (19.0, 30.0), (20.0, 30.0)),  # own change, then clamped
+        step(5, (20.0, 30.0), (20.0, 30.0), source="fallback-malformed-output"),  # not model-sourced
+    ]
+    run = write_run(tmp_path, pairs)
+    assert decision_metrics(run, 60)["own_change_pct"] == pytest.approx(100.0 * 2 / 4)
+
+
+def test_own_change_is_zero_without_pairs(tmp_path):
+    assert decision_metrics(sample_run(tmp_path), 60)["own_change_pct"] == 0.0
+
+
 def test_invalid_output_rate_uses_llm_call_decisions(tmp_path):
     m = decision_metrics(sample_run(tmp_path), 60)
     # Called: t0-t4, t7 (6 decisions); invalid: t3 and t4, over all 8 decisions.
