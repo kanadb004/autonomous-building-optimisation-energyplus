@@ -1099,3 +1099,34 @@ model has it:
 - `gemma4:e4b` gave valid replies in the earlier five-prompt measurement because
   that replay set `think` false. The config did not, so the sweep ran it with
   thinking on and every reply came back empty.
+
+### Deadline, rates and the latency level near the deadline
+
+2026-12-18, all from `qwen3:4b-q4_K_M` runs at one commit, on AC power.
+
+- **Faults deadline:** 25 s, `ceil(1.5 x 16.36)`, where 16.36 s is the
+  per-decision p95 of 428 fault-free benchmark decisions (median 15.15 s).
+- **Sustained throughput:** two back-to-back 7-day runs. First run: prefill
+  256 tok/s, generation 16.0 tok/s, 15.25 s per decision. Second: 257, 16.0,
+  15.28. No slowdown.
+- **Platform deadlines unchanged:** 90 s per request and 120 s per handshake
+  are more than twice the largest structured p95 seen (21.3 s). Raw cells keep
+  400 and 480 s; the slowest raw prompt evaluation was 74.1 s.
+- **Mac rates** (wall seconds per decision): 4B 16.5, `gemma4:e4b` 13.1, raw
+  70.4.
+- **Latency level near the deadline:** the first choice, deadline minus median
+  decision time, gave 10 s, an existing level, with 0 of 48 decisions late. The
+  second, deadline minus the median time without the injected wait in that run
+  (10.9 s), gave 14 s with 39 of 48 late (81%). The target was 20-80%; 14 s is
+  closer to 50% than 10 s and is kept. Chosen on the late share only.
+- **The transition is narrow.** At 14 s the first 9 decisions were on time and
+  all later ones late: decision time settled about 0.1 s over the deadline once
+  the prompt history had filled. Late shares near the deadline will depend on
+  the run length and machine speed.
+- **Model calls are faster when a wait is injected** (about 11 s against 15 s,
+  generation 23 against 16 tok/s, same token counts), probably because the
+  machine rests between calls. It was not measured directly.
+- **The 4B holds its setpoints.** In the 2-day winter run it applied 20/26 C on
+  42 of 50 decisions, nights included. So holding the last setpoints after a
+  missed deadline can give the same energy and comfort as no fault, and both
+  encodings tried chose the same setpoints at every step.

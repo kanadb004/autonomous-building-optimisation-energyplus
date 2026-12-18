@@ -27,7 +27,7 @@ def counts(scope="core", **kw):
 def test_core_runs_per_study():
     by_study, cells = counts()
     # The encoding study is 8 conditions: raw runs at precision 1 only.
-    assert by_study == {"baselines": 108, "benchmark": 126, "guardrail_ablation": 36, "encoding": 48, "faults": 114, "native_tools": 28}
+    assert by_study == {"baselines": 108, "benchmark": 126, "guardrail_ablation": 36, "encoding": 48, "faults": 126, "native_tools": 28}
     assert len(cells) == len({c.cell_id for c in cells})
 
 
@@ -37,7 +37,7 @@ def test_core_llm_decision_counts():
     for c in cells:
         if c.kind == "llm":
             decisions[c.study] += c.days * 24
-    assert decisions == {"benchmark": 21168, "guardrail_ablation": 6048, "encoding": 3456, "faults": 8208, "native_tools": 2016}
+    assert decisions == {"benchmark": 21168, "guardrail_ablation": 6048, "encoding": 3456, "faults": 9072, "native_tools": 2016}
 
 
 def test_full_scope_adds_to_core():
@@ -49,9 +49,9 @@ def test_full_scope_adds_to_core():
 
 def test_faults_pairs_every_condition_with_no_fallback():
     _, cells = counts(studies=["faults"])
-    assert {c.arm for c in cells}.__len__() == 19
+    assert {c.arm for c in cells}.__len__() == 21
     assert {c.subject for c in cells} == {"qwen3:4b-q4_K_M"}
-    assert sum(c.flags.get("no-fallback", False) is True for c in cells) == 10 * 6
+    assert sum(c.flags.get("no-fallback", False) is True for c in cells) == 11 * 6
 
 
 def test_raw_cells_alone_carry_their_own_deadlines():
@@ -235,7 +235,7 @@ def test_dry_run_prices_models_raw_and_injected_waits():
     assert abs(hrs(slow) - (168 * rate + plan["sim_overhead_s"]) / 3600) < 1e-9
     assert hrs(one("encoding", "qwen3:4b-q4_K_M", "raw-p1")) > 3 * hrs(one("encoding", "qwen3:4b-q4_K_M", "toon-p1"))
     base = 72 * rate + plan["sim_overhead_s"]
-    assert abs(hrs(one("faults", "qwen3:4b-q4_K_M", "latency30")) - (base + 72 * 30) / 3600) < 1e-9
+    assert abs(hrs(one("faults", "qwen3:4b-q4_K_M", "latency30")) - (base + 72 * min(30, MATRIX["s4_deadline_s"])) / 3600) < 1e-9
     assert abs(hrs(one("faults", "qwen3:4b-q4_K_M", "timeout10")) - (base + 72 * 0.10 * MATRIX["s4_deadline_s"]) / 3600) < 1e-9
 
 

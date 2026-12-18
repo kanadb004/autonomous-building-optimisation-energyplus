@@ -16,20 +16,19 @@ windows_days:
   short: 3
 
 # Handshake deadline in seconds for the faults study: ceil(1.5 x the p95
-# per-decision latency of 475 fault-free decisions on the Mac, 27.5 s). That
-# was measured on an earlier 4B build and is to be measured again.
+# per-decision latency of 428 fault-free decisions on the Mac, 16.4 s).
 # The sweep refuses real faults cells while it is null.
-s4_deadline_s: 42
+s4_deadline_s: 25
 
 # Per-decision seconds for --dry-run, used until runs.csv has measured rates.
-# Mac figures are measured wall time per decision (4B, on an earlier build: second half of two
-# back-to-back 7-day runs; phi4-mini and qwen2.5: 2-day runs; gemma4: call
-# median). Raw prompts and Colab are planning values. A dropped decision costs one deadline (unset_deadline_s
-# until s4_deadline_s is set).
+# Mac figures are measured wall time per decision (4B: two back-to-back 7-day
+# runs; gemma4, phi4-mini, qwen2.5 and raw: 2-day runs). Colab is a planning
+# value. A dropped decision costs one deadline (unset_deadline_s until
+# s4_deadline_s is set).
 planning:
-  mac_s_per_decision: {qwen2.5:3b-instruct: 11.9, qwen3:4b-q4_K_M: 22.5, phi4-mini: 10.5, "gemma4:e4b": 25.0}
+  mac_s_per_decision: {qwen2.5:3b-instruct: 11.9, qwen3:4b-q4_K_M: 16.5, phi4-mini: 10.5, "gemma4:e4b": 13.1}
   colab_s_per_decision: 9
-  raw_s_per_decision: 190
+  raw_s_per_decision: 70
   native_calls: 3
   non_llm_run_s: 120
   sim_overhead_s: 90
@@ -97,8 +96,8 @@ studies:
       - {arm: toon-p1, flags: {encoding: toon, precision: 1}}
       - {arm: raw-p1, flags: {encoding: raw, precision: 1}, raw: true}
 
-  # 19 conditions, all on qwen3:4b-q4_K_M: nine faults with the fallback on, the same
-  # nine with it off, and a fault-free run with it off. `deadline` marks cells
+  # 21 conditions, all on qwen3:4b-q4_K_M: ten faults with the fallback on, the same
+  # ten with it off, and a fault-free run with it off. `deadline` marks cells
   # that take s4_deadline_s.
   faults:
     kind: llm
@@ -113,6 +112,7 @@ studies:
       - {arm: latency2, flags: {fault-latency-s: 2}, deadline: true}
       - {arm: latency5, flags: {fault-latency-s: 5}, deadline: true}
       - {arm: latency10, flags: {fault-latency-s: 10}, deadline: true}
+      - {arm: latency14, flags: {fault-latency-s: 14}, deadline: true}
       - {arm: latency30, flags: {fault-latency-s: 30}, deadline: true}
       - {arm: timeout5, flags: {fault-timeout-p: 0.05}, deadline: true}
       - {arm: timeout10, flags: {fault-timeout-p: 0.10}, deadline: true}
@@ -122,6 +122,7 @@ studies:
       - {arm: nofallback-latency2, flags: {fault-latency-s: 2, no-fallback: true}, deadline: true}
       - {arm: nofallback-latency5, flags: {fault-latency-s: 5, no-fallback: true}, deadline: true}
       - {arm: nofallback-latency10, flags: {fault-latency-s: 10, no-fallback: true}, deadline: true}
+      - {arm: nofallback-latency14, flags: {fault-latency-s: 14, no-fallback: true}, deadline: true}
       - {arm: nofallback-latency30, flags: {fault-latency-s: 30, no-fallback: true}, deadline: true}
       - {arm: nofallback-timeout5, flags: {fault-timeout-p: 0.05, no-fallback: true}, deadline: true}
       - {arm: nofallback-timeout10, flags: {fault-timeout-p: 0.10, no-fallback: true}, deadline: true}
