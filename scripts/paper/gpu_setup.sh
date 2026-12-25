@@ -27,7 +27,7 @@ done
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 mkdir -p "$ROOT"
 ROOT=$(cd "$ROOT" && pwd)
-mkdir -p "$ROOT"/{downloads,models,logs,run,home,uv-cache}
+mkdir -p "$ROOT"/{downloads,models,logs,run,home,uv-cache,cuda_cache}
 
 need_tool() {  # need_tool name: install with apt only when running as root (Colab)
   command -v "$1" >/dev/null && return 0
@@ -110,7 +110,11 @@ for ((i = 0; i < SERVERS; i++)); do
   if [ -n "${CORES_PER_SERVER:-}" ]; then
     pin=(taskset -c "$((i * CORES_PER_SERVER))-$(((i + 1) * CORES_PER_SERVER - 1))")
   fi
-  HOME=$ROOT/home CUDA_VISIBLE_DEVICES=$i OLLAMA_HOST=127.0.0.1:$port OLLAMA_MODELS=$ROOT/models \
+  # Without a kernel cache every model load compiles the GPU kernels again and
+  # the first request after it is very slow. Some images switch the cache off.
+  cache=(CUDA_CACHE_DISABLE=0 CUDA_CACHE_PATH="$ROOT/cuda_cache" CUDA_CACHE_MAXSIZE=4294967296)
+  echo "$(date +%FT%T) server $i start: ${cache[*]}" | tee -a "$ROOT/logs/ollama_$i.log"
+  env "${cache[@]}" HOME=$ROOT/home CUDA_VISIBLE_DEVICES=$i OLLAMA_HOST=127.0.0.1:$port OLLAMA_MODELS=$ROOT/models \
     OLLAMA_NUM_PARALLEL=1 OLLAMA_MAX_LOADED_MODELS=1 \
     nohup setsid ${pin[@]+"${pin[@]}"} "$ROOT/ollama/bin/ollama" serve >> "$ROOT/logs/ollama_$i.log" 2>&1 < /dev/null &
   echo $! > "$ROOT/run/ollama_$i.pid"

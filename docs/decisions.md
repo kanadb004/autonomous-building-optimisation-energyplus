@@ -1178,3 +1178,25 @@ pilot showed why that was not enough.
 - **Counts.** Encoding 2 x 8 x 6 x 72 = 6,912 decisions (96 runs); faults
   2 x 21 x 6 x 72 = 18,144 (252 runs). The fault-free reference rows are derived
   for every model of the two studies from its benchmark mixed runs.
+
+## Sweep rates, projected finish and the second platform
+
+Measured 2026-12-25. Times are estimates from median rates and can move.
+
+- **Mac**, seconds per decision (median of the finished 7-day `benchmark` cells
+  in `runs.csv`): qwen2.5:3b-instruct 13.2, qwen3:4b-q4_K_M 18.0, phi4-mini
+  12.6, gemma4:e4b 15.1.
+- **GPU machine** (2 x H100 NVL), seconds per decision (median of the 2-day
+  quick cells, model load excluded): llama3.1:8b 1.13, qwen3:8b 1.21,
+  qwen3:14b 1.66.
+- **Mac finish.** `--scope core`: 376 of 454 cells done, about 61 h left, so
+  about 2026-12-28. `--scope full` adds 234 cells and about 112 h after that,
+  so about 2027-01-02.
+- **GPU finish.** `--scope core` is 84 cells, about 6 h on one GPU and 3 h on
+  two. `--scope full` adds 156 cells, about 9 h on one GPU and 4 h on two. Both
+  fit in the day the run starts.
+- **Cross-platform plant check.** RBC5Zone, mixed winter, seed 0 gives
+  621.9928086306423 kWh on the GPU machine's CPU and on the Mac.
+- **Kernel cache.** The GPU image switches the CUDA kernel cache off, so every
+  model load compiled the kernels again and the first request took over a
+  minute. `gpu_setup.sh` turns the cache on for the Ollama servers.
