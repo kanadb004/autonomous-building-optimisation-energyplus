@@ -17,15 +17,20 @@ from abms.controllers.base import Controller
 from abms.telemetry import ZONE_NAMES
 
 HORIZON_H = 5
-FEATURES = ["1", "zone_temp", "outdoor_temp", "hour_sin", "hour_cos", "occupied_fraction", "heating_hinge", "cooling_hinge"]
+# Share of the indoor-outdoor gap a zone drifts in an hour with the HVAC idle.
+DRIFT = 0.1
+FEATURES = ["1", "zone_temp", "outdoor_temp", "hour_sin", "hour_cos", "occupied_fraction", "heating_hinge", "cooling_hinge",
+            "drifted_heating_hinge", "drifted_cooling_hinge"]
 ROM_PATH = Path(__file__).resolve().parents[3] / "config" / "mpc_rom.yaml"
 
 
 def features(temp, outdoor, hour, occupied, heating, cooling) -> np.ndarray:
     """The regressors on a new last axis. Arguments broadcast, hour is a scalar."""
     angle = 2 * math.pi * hour / 24
+    drifted = temp + DRIFT * (outdoor - temp)  # a zone often ends the hour held at a setpoint
     parts = [1.0, temp, outdoor, math.sin(angle), math.cos(angle), occupied,
-             np.maximum(0.0, heating - temp), np.maximum(0.0, temp - cooling)]
+             np.maximum(0.0, heating - temp), np.maximum(0.0, temp - cooling),
+             np.maximum(0.0, heating - drifted), np.maximum(0.0, drifted - cooling)]
     return np.stack(np.broadcast_arrays(*parts), axis=-1).astype(float)
 
 
