@@ -215,7 +215,7 @@ def test_accepted_extra_sha_is_allowed_and_unlisted_is_not(tmp_path):
 
 
 def test_accepted_shas_default_is_read_from_the_matrix():
-    assert aggregate.accepted_shas() == set()
+    assert aggregate.accepted_shas() == {"8372eafb1b1731b2358d0476de92a53af93501dc"}
 
 
 def test_reference_rows_are_derived_for_every_model_of_the_two_studies(tmp_path, monkeypatch):
