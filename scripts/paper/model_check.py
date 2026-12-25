@@ -101,7 +101,8 @@ def main(argv=None) -> int:
     args = p.parse_args(argv)
     records = []
     for model in args.models:
-        agent = build_llm_agent({"model": model, "host": args.host, "seed": 0})[0]
+        # A cold load of a large model can outlast the sweep's request timeout.
+        agent = build_llm_agent({"model": model, "host": args.host, "seed": 0, "request_timeout_s": 900})[0]
         digests = {m.model: m.digest for m in agent.client.list().models}
         agent.warmup()
         record = check(agent, digests.get(model) or digests.get(f"{model}:latest"), args.modes.split(","))
