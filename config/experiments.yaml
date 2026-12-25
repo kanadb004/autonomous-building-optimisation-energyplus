@@ -165,4 +165,4 @@ studies:
 
 # Git SHAs that may appear next to the main one inside a study, each with the
 # tag it belongs to. Entries are {sha, tag}.
-accepted_shas: []
+accepted_shas: [{sha: 8372eafb1b1731b2358d0476de92a53af93501dc, tag: v2.0.1-bench}]
