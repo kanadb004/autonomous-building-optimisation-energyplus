@@ -89,6 +89,17 @@ def test_bench_refuses_other_prompts(tmp_path):
         latency_bench.run(["b"], prompts[:1], tmp_path, "url", lambda m, u: FakeAgent(m), INFO)
 
 
+def test_bench_stops_when_a_measured_call_loads_the_model(tmp_path):
+    class Cold(FakeClient):
+        def chat(self, **kwargs):
+            return {**super().chat(**kwargs), "load_duration": 9_000_000_000}
+
+    prompts = latency_bench.load_prompts([prompt_file(tmp_path / "p.jsonl.gz", "p", 2)], 2)
+    with pytest.raises(SystemExit):
+        latency_bench.run(["a"], prompts, tmp_path, "url", lambda m, u: FakeAgent(m, Cold()), INFO)
+    assert not (tmp_path / "latency_bench.csv").exists()
+
+
 def test_model_check_passes_a_clean_reply():
     record = model_check.check(FakeAgent("a"), "d1")
     assert record["ok"] and record["leaked_replies"] == 0 and record["setpoints"] == (21, 24)

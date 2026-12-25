@@ -1,7 +1,9 @@
 """Replay saved prompts through each model and record per-call latency.
 
 Requests use the sweep's settings (reply schema, per-model sampling, reply cap,
-thinking off where configured). Each model is loaded with a warm-up call first.
+thinking off where configured). Each model is loaded with a warm-up call first;
+the client timeout is long enough for a cold load, and the run stops if a
+measured call still had to load the model.
 A model already complete in the output CSV is skipped.
 
 Prompt files are prompts.jsonl.gz files from a run; with more than one file the
@@ -31,6 +33,10 @@ from abms import metrics  # noqa: E402
 from abms.agent_runner import build_llm_agent  # noqa: E402
 from abms.controllers.llm_agent import REPLY_SCHEMA, strip_think  # noqa: E402
 from abms.decision_parsing import DecisionParseError, parse_decision  # noqa: E402
+
+# A cold load of a large model can outlast the sweep's request timeout.
+TIMEOUT_S = 900
+MAX_LOAD_NS = 5e9
 
 COLUMNS = [
     "model", "index", "sim_datetime", "latency_s", "prompt_eval_count", "prompt_eval_duration",
@@ -84,6 +90,8 @@ def bench_model(agent, prompts: list, sha: str) -> list:
             keep_alive=agent.keep_alive, options=agent.options, **agent.chat_kwargs,
         )
         latency = time.monotonic() - started
+        if (response.get("load_duration") or 0) > MAX_LOAD_NS:
+            raise SystemExit(f"{agent.model}: call {i} had to load the model, the warm-up did not work")
         content, think_chars = strip_think(response["message"]["content"])
         try:
             parse_decision(content)
@@ -163,7 +171,7 @@ def main(argv=None) -> int:
     prompts = load_prompts(args.prompts, args.n)
 
     def make_agent(model, url):
-        return build_llm_agent({"model": model, "host": url, "seed": 0})[0]
+        return build_llm_agent({"model": model, "host": url, "seed": 0, "request_timeout_s": TIMEOUT_S})[0]
 
     probe = make_agent(args.models[0], args.host)
     version, digests = ollama_info(args.host, probe.client, args.models)
