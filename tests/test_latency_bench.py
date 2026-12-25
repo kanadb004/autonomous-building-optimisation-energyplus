@@ -112,3 +112,21 @@ def test_model_check_passes_a_clean_reply():
 ])
 def test_model_check_stops_on_leak_or_bad_reply(client):
     assert not model_check.check(FakeAgent("a", client), "d1")["ok"]
+
+
+def test_model_check_native_uses_the_runner_prompt_and_server_tools():
+    class Caller(FakeClient):
+        def chat(self, **kwargs):
+            reply = super().chat(**kwargs)
+            if "tools" in kwargs:
+                reply["message"] = {"content": "", "tool_calls": [{"function": {"name": "get_building_state", "arguments": {}}}]}
+            return reply
+
+    client = Caller()
+    agent = FakeAgent("a", client)
+    agent.options = {"seed": 0, "num_ctx": 8192}
+    record = model_check.check(agent, "d1", ["native"])
+    assert record["ok"] and record["native_tool_call"] and record["native_first_tool"] == "get_building_state"
+    call = client.calls[-1]
+    assert "## How you act in this mode" in call["messages"][0]["content"]
+    assert {t["function"]["name"] for t in call["tools"]} >= {"get_building_state", "set_zone_setpoints"}
