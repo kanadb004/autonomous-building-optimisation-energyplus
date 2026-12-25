@@ -70,6 +70,19 @@ if [ ! -x "$EPLUS_DIR/energyplus" ]; then
   echo "$name" > "$EPLUS_DIR/build.txt"
 fi
 
+# EnergyPlus links against libX11. On machines without it, unpack the Ubuntu
+# packages under ROOT (apt with private state directories needs no root).
+SYSLIBS=$ROOT/sysroot/usr/lib/x86_64-linux-gnu
+eplus_missing() { LD_LIBRARY_PATH=$SYSLIBS ldd "$EPLUS_DIR/libenergyplusapi.so" | grep -q "not found"; }
+if eplus_missing; then
+  apt=(apt-get -q -o Dir::State::Lists="$ROOT/apt/lists" -o Dir::Cache="$ROOT/apt/cache" -o Debug::NoLocking=1)
+  mkdir -p "$ROOT"/apt/{lists/partial,cache/archives/partial,debs} "$ROOT/sysroot"
+  "${apt[@]}" update > "$ROOT/logs/apt.log" 2>&1
+  (cd "$ROOT/apt/debs" && "${apt[@]}" download libx11-6 libxcb1 libxau6 libxdmcp6 libbsd0 libmd0 >> "$ROOT/logs/apt.log" 2>&1)
+  for deb in "$ROOT"/apt/debs/*.deb; do dpkg-deb -x "$deb" "$ROOT/sysroot"; done
+  if eplus_missing; then echo "EnergyPlus still has missing libraries" >&2; exit 1; fi
+fi
+
 export UV_CACHE_DIR=$ROOT/uv-cache
 command -v uv >/dev/null || python3 -m pip install -q uv
 [ -x "$ROOT/venv/bin/python" ] || uv venv -q --python "$(command -v python3)" "$ROOT/venv"
@@ -79,6 +92,7 @@ cat > "$ROOT/env.sh" <<EOF
 export HOME="$ROOT/home"
 export PATH="$ROOT/venv/bin:$ROOT/ollama/bin:\$PATH"
 export OLLAMA_MODELS="$ROOT/models"
+export LD_LIBRARY_PATH="$SYSLIBS\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
 export ENERGYPLUS_DIR="$EPLUS_DIR"
 export EPLUS_PATH="$EPLUS_DIR"
 export PYTHONPATH="$REPO/src:$EPLUS_DIR"
